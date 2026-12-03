@@ -95,20 +95,30 @@ int socks5_connect_with_config(SOCKET s, int family, const UINT8 *dest_addr, UIN
 
     if (send(s, (char*)buf, len, 0) != len) return -1;
 
-    // Read reply (variable length based on ATYP)
+    // Read reply (variable length based on ATYP).
+    // The tail is read back into `buf`, which overwrites the 4-byte header we
+    // just parsed - so the ATYP (and the domain length byte) must be latched
+    // into locals before that. Reading buf[3]/buf[4] *after* the tail recv was
+    // a real bug: for ATYP_DOMAIN buf[4] then held a leftover byte from the
+    // request we had just built (the domain length), so the second recv asked
+    // for name_len + 2 bytes on top of the 3 already consumed -> the handshake
+    // swallowed 2 bytes of the tunnelled payload (TLS ClientHello truncated).
     if (recv_n(s, buf, 4) != 0) return -1;
     if (buf[0] != SOCKS5_VERSION || buf[1] != 0x00) return -1;
 
-    int reply_rest = 2;
-    if (buf[3] == SOCKS5_ATYP_IPV4) reply_rest += 4;
-    else if (buf[3] == SOCKS5_ATYP_IPV6) reply_rest += 16;
-    else if (buf[3] == 0x03) reply_rest += 1;
-    if (recv_n(s, buf, reply_rest) != 0) return -1;
-    if (buf[3] == 0x03) {
-        // Domain name: variable length
-        int name_len = buf[4];
-        if (recv_n(s, buf, name_len + 2) != 0) return -1;
+    int reply_rest;
+    if (buf[3] == SOCKS5_ATYP_IPV4) {
+        reply_rest = 4 + 2;                       // BND.ADDR + BND.PORT
+    } else if (buf[3] == SOCKS5_ATYP_IPV6) {
+        reply_rest = 16 + 2;
+    } else if (buf[3] == SOCKS5_ATYP_DOMAIN) {
+        if (recv_n(s, buf, 1) != 0) return -1;    // BND.ADDR length byte
+        reply_rest = (int)buf[0] + 2;             // domain + BND.PORT
+    } else {
+        return -1;                                // reserved ATYP: malformed
     }
+    if (reply_rest > (int)sizeof(buf)) return -1;
+    if (recv_n(s, buf, reply_rest) != 0) return -1;
 
     return 0;
 }
