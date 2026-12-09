@@ -1360,8 +1360,35 @@ function Stop-WinDivert {
 }
 
 # 1. wait for the app to fully exit (name without .exe)
-while (Get-Process -Name $ExeName -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 1 }
-L "app exited"
+$waited = 0
+while ((Get-Process -Name $ExeName -ErrorAction SilentlyContinue) -and $waited -lt 60) {
+    Start-Sleep -Seconds 1
+    $waited++
+}
+L ("app exited (waited " + $waited + "s)")
+
+# 1b. A gone process does NOT mean a released image.
+#     Defender / Search Indexer keep the .exe image open for seconds after the
+#     process exits. During that window a rename of the dist directory fails with
+#     ACCESS_DENIED, and handle.exe reports nothing because this is an image
+#     section, not a handle. The old code only checked Get-Process, so it started
+#     swapping while the image was still held and failed all 15 retries.
+#     The only reliable test is to try opening the file for exclusive write.
+$unlockWait = 0
+for ($i = 0; $i -lt 30; $i++) {
+    if (-not (Test-Path -LiteralPath $Exe)) { break }
+    $busy = $false
+    try {
+        $fs = [System.IO.File]::Open($Exe, [System.IO.FileMode]::Open,
+                                     [System.IO.FileAccess]::ReadWrite,
+                                     [System.IO.FileShare]::None)
+        $fs.Close()
+    } catch { $busy = $true }
+    if (-not $busy) { break }
+    Start-Sleep -Seconds 1
+    $unlockWait++
+}
+L ("exe unlock check done (waited " + $unlockWait + "s)")
 
 # 2. stop the WinDivert kernel driver so its .sys image is unlocked
 Stop-WinDivert | Out-Null
@@ -1389,21 +1416,43 @@ if (Remove-Path $OldDir) {
 
 # 4. swap: Dist -> OldDir, NewDir -> Dist. Success means NewDir is consumed and
 #    Dist exists, NOT merely that some exe is present (the old one always was).
+#    Directory.Move is used instead of Rename-Item because it reports the real
+#    reason (ACCESS_DENIED vs path-in-use) in a catchable exception; the old
+#    -ErrorAction SilentlyContinue threw that away and left only "swap ok=False".
 $ok = $false
-for ($i = 0; $i -lt 15 -and -not $ok; $i++) {
-    if ((Test-Path $Dist) -and (Test-Path $NewDir) -and -not (Test-Path $OldDir)) {
-        Rename-Item $Dist $OldDir -Force -ErrorAction SilentlyContinue
+$lastErr = ''
+for ($i = 0; $i -lt 20 -and -not $ok; $i++) {
+    if ((Test-Path -LiteralPath $Dist) -and (Test-Path -LiteralPath $NewDir) -and -not (Test-Path -LiteralPath $OldDir)) {
+        try { [System.IO.Directory]::Move($Dist, $OldDir) }
+        catch { $lastErr = $_.Exception.Message; L ("dist->old FAILED: " + $lastErr) }
     }
-    if ((Test-Path $NewDir) -and -not (Test-Path $Dist)) {
-        Rename-Item $NewDir $Dist -Force -ErrorAction SilentlyContinue
+    if ((Test-Path -LiteralPath $NewDir) -and -not (Test-Path -LiteralPath $Dist)) {
+        try { [System.IO.Directory]::Move($NewDir, $Dist) }
+        catch { $lastErr = $_.Exception.Message; L ("new->dist FAILED: " + $lastErr) }
     }
-    if ((-not (Test-Path $NewDir)) -and (Test-Path $Dist) -and (Test-Path $Exe)) {
+    if ((-not (Test-Path -LiteralPath $NewDir)) -and (Test-Path -LiteralPath $Dist) -and (Test-Path -LiteralPath $Exe)) {
         $ok = $true
     } else {
         Start-Sleep -Seconds 1
     }
 }
-L ("swap ok=" + $ok)
+L ("swap ok=" + $ok + " lastErr=[" + $lastErr + "]")
+
+# 4b. On failure, record WHICH file is still held. Without this the next run has
+#     nothing to go on but "swap ok=False", which is what made this bug opaque.
+if (-not $ok) {
+    L ("state: dist=" + (Test-Path -LiteralPath $Dist) + " new=" + (Test-Path -LiteralPath $NewDir) + " old=" + (Test-Path -LiteralPath $OldDir))
+    foreach ($f in @('IntegratedApp.exe','WinDivert.dll','WinDivert64.sys','NetRedirector.dll')) {
+        $p = Join-Path $Dist $f
+        if (-not (Test-Path -LiteralPath $p)) { continue }
+        try {
+            $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open,
+                                         [System.IO.FileAccess]::ReadWrite,
+                                         [System.IO.FileShare]::None)
+            $fs.Close()
+        } catch { L ("still locked: " + $f + " -> " + $_.Exception.Message) }
+    }
+}
 
 # 5. preserve runtime data (config, vpn history)
 foreach ($f in @('config.json','vpn_history.json')) {
@@ -1417,7 +1466,11 @@ if (Test-Path $Exe) {
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $Exe
-        $psi.WorkingDirectory = $Dist
+        # CWD must NOT be inside $Dist: while any process has its current
+        # directory there, that directory cannot be renamed, and handle.exe shows
+        # nothing because a CWD is not a handle. Setting it to the dist folder
+        # (the old behaviour) planted a silent trap for the NEXT update.
+        $psi.WorkingDirectory = (Split-Path -Parent $Dist)
         $psi.UseShellExecute = $false
         [System.Diagnostics.Process]::Start($psi) | Out-Null
         L ("restart OK  (swap=" + $ok + ")")

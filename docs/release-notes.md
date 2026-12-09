@@ -1,118 +1,92 @@
-# NetRedirector v2.1.2
+# NetRedirector v2.1.3
 
-## 讓「卡頓」在日誌裡看得見
+## 自動更新「下載完成卻換不上」的修復
 
-這一版沒有新功能，也沒有改變任何連線行為 —— **只增加診斷**。起因是一個查了很久的
-現象：透過代理看影片會週期性卡頓，但引擎日誌一個字都沒提。
+v2.1.2 發佈後立刻踩到：點「更新重啟」會產生 `IntegratedApp.dist.new`，但重啟後
+**仍是舊版**，`.new` 原封不動留在那裡。
 
-追下去發現三處「該說話的時候完全沉默」的地方，每一個都會把真正的原因藏起來：
+日誌只有這幾行，而且每次**剛好卡 15 秒**：
 
-- 連不上代理時，錯誤碼**恆為 `0`**，看不出是「手機沒在聽」還是「手機完全沒回應」。
-- 握手失敗時，代理回的原因碼被壓成 `-1`，看不出是「代理自己沒路」還是「代理關了連線」。
-- **已建立的轉發完全靜默** —— 卡住時日誌沒有任何一行，這是卡頓無法歸因的根本原因。
+```
+12:54:38  app exited
+12:54:47  old cleared
+12:55:02  swap ok=False     ← 15 次重試全失敗
+```
 
-三處都只動日誌與回傳值，不改任何資料路徑。
+三個缺陷疊在一起，任何一個單獨修都修不好。
 
 ---
 
-## 一、`(WSA error 0)` —— 錯誤碼恆為零
+## 一、只等「進程消失」，沒等「exe 解鎖」
 
-**現象**：連不上代理時日誌印
+舊腳本是這樣等的：
 
+```powershell
+while (Get-Process -Name $ExeName) { Start-Sleep 1 }
 ```
-Dropped connection to 1.2.3.4:443: cannot reach proxy 192.168.1.178:1080 (WSA error 0)
+
+`Get-Process` 回空**不代表 exe 檔案可寫**。Defender、Search Indexer 在進程退出後
+仍持有 exe 的映像數秒，這段時間去 rename 整個目錄，Windows 直接回 `ACCESS_DENIED`。
+
+**這也是這個 bug 特別難查的原因**：用 `handle.exe` 去查是誰鎖著，會得到
+`No matching handles found` —— 因為那**不是句柄，而是 image section**，
+句柄工具看不見。⇒ **「查不到句柄」不等於「沒人鎖」。**
+
+**修法**：進程消失後，用**獨佔方式實際試開 exe**，開得動才算解鎖，最多等 30 秒。
+
+```powershell
+$fs = [System.IO.File]::Open($Exe, 'Open', 'ReadWrite', 'None')
 ```
 
-`0` 在 Winsock 裡的意思是「成功」，所以這行等於什麼都沒說。
-
-**根因**：`connect_with_timeout()` 內部用非阻塞 `connect` + `select` +
-`getsockopt(SO_ERROR)` 取得真正的原因，但取到之後**直接丟掉**，回傳只有
-`TRUE`/`FALSE`。呼叫端於是 `WSAGetLastError()` —— 而這個值早就被
-`getsockopt` 消耗掉了，永遠是 `0`。
-
-**修法**：`connect_with_timeout()` 新增 `int *out_error` 出參（可為 `NULL`），
-把 `SO_ERROR` 原樣帶出；`select` 逾時則明確填 `WSAETIMEDOUT`。新增
-`wsa_error_text()` 把代碼翻成短名（靜態字串，執行緒安全）。
-
-現在同一行會說清楚：
-
-```
-(WSA error 10061: connection refused)   ← 手機沒在聽 1080
-(WSA error 10060: timed out)            ← 手機完全沒回應（Wi-Fi 掉了）
-(WSA error 10065: no route to host)     ← 路由不可達
-```
+這是唯一可靠的判據。
 
 ---
 
-## 二、`handshake ... failed (result=-1)` —— 代理的答覆被壓成一個數字
+## 二、錯誤被完全吞掉
 
-**現象**：SOCKS5 握手失敗時一律印 `result=-1`。
+```powershell
+$ErrorActionPreference = 'SilentlyContinue'
+Rename-Item $Dist $OldDir -Force -ErrorAction SilentlyContinue
+```
 
-**根因**：`socks5_connect_with_config()` 的每一個失敗分支都 `return -1`。
-但 SOCKS5 的 REP 欄位（RFC 1928 §6）本身就是答案：`REP=4` 是「代理的
-上游沒有路」—— 那是**手機／蜂巢側**的問題，跟代理程式本身無關；`REP=5` 是
-「連線被拒」；`REP=3` 是「網路不可達」。全壓成 `-1` 之後，這三種完全不同的
-處置被混為一談。
+真實原因（拒絕存取？目標已存在？路徑不存在？）全部消失，日誌只剩 `swap ok=False`。
+**報了失敗卻不報原因，這本身就是缺陷。**
 
 **修法**：
 
-- 新增 `SOCKS5_RESULT_OK / _IO / _METHOD / _AUTH / _MALFORMED` 具名代碼，
-  **正整數保留給代理回傳的 REP 原值**（不重新編號，直接透傳）。
-- 新增 `socks5_result_text()` 對照表（`static const char *const`，不用
-  `snprintf` 共用緩衝區 —— `connection_handler` 是多執行緒的）。
-- 日誌改為：
-
-```
-Dropped connection to example.com:443: SOCKS5 handshake with proxy
-192.168.1.178:1080 failed (result=4, REP=4 (host unreachable))
-```
-
-`result` 為正整數 1~8 時就是代理回的原因碼；`-1` 收窄為「送收失敗，代理關掉了連線」。
+- 改用 `[System.IO.Directory]::Move()` + `try/catch`，把真實訊息寫進日誌。
+  （順帶一提：`Rename-Item` 對被鎖的目錄會誤報「找不到路徑」，
+  `Directory.Move` 才正確報「拒絕存取路徑」——診斷一律用 .NET 版。）
+- 失敗時**逐個檔案試開**，把「到底哪個檔案還被鎖」寫進日誌。
 
 ---
 
-## 三、已建立的轉發完全靜默（卡頓無法歸因的真正原因）
+## 三、給下一次埋的地雷：CWD 鎖
 
-**現象**：握手成功之後，日誌不再有任何一行。影片卡 60 秒，日誌空白。
+重啟時用的是 `$psi.WorkingDirectory = $Dist`。只要進程的**當前工作目錄**在 dist 裡，
+該目錄就無法 rename —— 而 **CWD 同樣不是句柄，`handle.exe` 一樣查不到**。
 
-**根因**：握手完成後 `SO_RCVTIMEO` 與 `SO_SNDTIMEO` 都被設成無限，
-`transfer_handler()` 就是一個純粹的 `recv → send` 搬運迴圈。對端一旦黑掉
-（電信商重綁 PDN、代理的 socket 死掉），執行緒就**永遠卡在 `recv()`**，
-不報錯、不計時、不記錄。
+就算前兩個修好了，下一次更新還會再中一次。
 
-⇒ 「影片一直轉圈」與「影片正常」在日誌上**完全無法區分**，只能靠旁邊掛一支
-外部探針才看得出差異。這就是為什麼這個問題查了這麼久。
-
-**修法**：在每次 `recv()` 前加一個 **1 秒 `select()`**，把靜默變成兩行：
-
-```
-Relay stalled 47s on download: 2001:ee0:2801:bd:fff0::1 (moved 175 KB before it stopped)
-Relay resumed after 47s on download: 2001:ee0:2801:bd:fff0::1
-```
-
-- **只記錄已經搬過 128 KB 的連線**，所以 HTTP keep-alive、SSE、閒置的瀏覽器
-  socket 這些「本來就該安靜」的連線不會洗版。
-- 停滯與恢復用**兩個獨立的節流槽**，恢復那一行不會被併進它對應的停滯行。
-- ⚠️ **沒有用 `SO_RCVTIMEO`**：MSDN 明確指出 `recv` 逾時後 socket 狀態不確定。
-  `select()` 輪詢是唯一安全的做法，成本在 1 Gbps 下也測不出來。
-- 這是**純日誌變更**：不關閉、不限速、不改變任何連線。
+**修法**：`WorkingDirectory` 改成 dist 的**父目錄**。
 
 ---
+
+## 其他
+
+- 重試次數 15 → 20。
+- 失敗時額外記錄三個目錄的存在狀態（`dist` / `new` / `old`），讓下次的日誌能直接定位。
 
 ## 測試
 
-- **`pytest` 282 passed**。
-- C 測試 **10 個檔案、318 項、0 FAIL**（`tests/test_socks5_reply.c` 由 4 項增為 6 項）。
-  新增兩項：假代理回 `0x05 0x04 ...`，驗證 `REP=4` **原樣透傳**（不可壓成 `-1`）、
-  且 `socks5_result_text(4)` 回 `REP=4 (host unreachable)`。
-- `flake8` **淨變化為 0**。
-- `NetRedirector.dll` 重新建置，**24 個匯出符號與前一版完全一致**（純內部變更，
-  ABI 未動）。
+- 產生的 PowerShell 腳本**純 ASCII**（0 個非 ASCII 字元）—— 這是硬性要求，
+  否則 PowerShell 5.1 會把 UTF-8 誤讀成 ANSI 造成亂碼。
+- `updater.py` 語法檢查通過；四處修改以字串比對確認全部落地。
+- 六個 C 宿主測試套件仍全 **ALL PASS**（本次未動 C 程式碼）。
 
 ## 升級方式
 
-使用內建自動更新即可，版本號從 2.1.1 → **2.1.2**。
+⚠️ **這一版無法靠內建更新升上去** —— 壞掉的正是更新器本身。
 
-> ⚠️ 這一版改的是 C 核心（`NetRedirector.dll`）。若你跑的是打包版，
-> **只替換 `.py` 不會生效**，請用釋出的 zip 覆蓋，並**完全關閉程式再重開**
-> （只按「停止／啟動」不會重新載入 DLL）。
+請直接下載本頁 zip，**完全關閉程式**後整個目錄覆蓋（保留 `config.json`、
+`vpn_history.json`）。從 2.1.3 開始，自動更新就恢復正常。
