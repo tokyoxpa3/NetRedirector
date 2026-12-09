@@ -203,6 +203,12 @@ typedef struct {
 typedef struct {
     SOCKET from_socket;
     SOCKET to_socket;
+    // [Added] Diagnostics only. The relay used to carry nothing but the two
+    // socket handles, so a stalled flow could not even name its destination.
+    // dest is the original target ("1.2.3.4", "2001:db8::1"); downlink is TRUE
+    // for the proxy->client direction, which is the one a download stalls on.
+    char dest[64];
+    BOOL downlink;
 } TRANSFER_CONFIG;
 
 // Logged Connection for Deduplication
@@ -305,5 +311,14 @@ void log_message_throttled(UINT32 slot, DWORD interval_ms, const char *msg, ...)
 // far longer window; the TCP window is deliberately left alone.
 #define NR_THROTTLE_UNKNOWN_PID_UDP  8  // pid unresolved on UDP -> normal, harmless
 #define NR_THROTTLE_UNKNOWN_PID_UDP_MS 60000
+// Established relays used to be completely silent: after the handshake both
+// SO_RCVTIMEO and SO_SNDTIMEO are infinite, so a flow that stops receiving
+// blocks in recv() forever and the log says nothing. The only visible symptom
+// was the client stalling - which is exactly why "the video keeps buffering"
+// could not be told apart from "the video is fine" without an external probe.
+// These two slots make the stall and its recovery visible. They are separate
+// slots so a recovery line is never collapsed into the stall line it belongs to.
+#define NR_THROTTLE_RELAY_STALL      9  // an established relay stopped moving bytes
+#define NR_THROTTLE_RELAY_RESUME    10  // ... and started again
 
 #endif // NR_COMMON_H

@@ -29,7 +29,17 @@ void clear_dns_snoop_cache(void);                                  // [Added] cl
 const char* extract_filename(const char* path);
 void EnableKeepAlive(SOCKET s);
 void disable_udp_connreset(SOCKET s);   // [Added] stop ICMP-unreachable surfacing as WSAECONNRESET on recvfrom
-BOOL connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, DWORD timeout_ms);   // [Added] bounded connect for proxy dial-outs
+// [Added] bounded connect for proxy dial-outs.
+// out_error (may be NULL) receives the real cause of a failure: the SO_ERROR
+// reported by getsockopt, or WSAETIMEDOUT when the timeout expired. It used to
+// be dropped on the floor, so every failure - refusal, RST, unreachable host,
+// silent timeout - printed the same "WSA error 0" and the log could not tell
+// "the phone is not listening" from "the phone never answered".
+BOOL connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, DWORD timeout_ms, int *out_error);
+
+// [Added] Short name for a Winsock error code, for log lines that would
+// otherwise print a bare number. Static strings only (thread-safe).
+const char *wsa_error_text(int error);
 void base64_encode(const char* input, char* output, size_t output_size);
 
 // Process ID & Name Resolution

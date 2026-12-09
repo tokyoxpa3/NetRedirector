@@ -866,34 +866,80 @@ void disable_udp_connreset(SOCKET s)
 // dead proxy; with thread-per-connection those stalled threads pile up.
 // Returns TRUE when connected, FALSE on failure/timeout (socket left in
 // blocking mode either way; caller decides whether to close it).
-BOOL connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, DWORD timeout_ms)
+const char *wsa_error_text(int error)
+{
+    // Static strings only: called from every connection_handler thread.
+    switch (error) {
+        case 0:            return "no error";
+        case WSAEACCES:          return "access denied";
+        case WSAEADDRNOTAVAIL:   return "address not available";
+        case WSAENETDOWN:        return "network is down";
+        case WSAENETUNREACH:     return "network unreachable";
+        case WSAENETRESET:       return "network dropped the connection";
+        case WSAECONNABORTED:    return "connection aborted";
+        case WSAECONNRESET:      return "connection reset by peer";
+        case WSAENOBUFS:         return "no buffer space";
+        case WSAENOTCONN:        return "socket not connected";
+        case WSAETIMEDOUT:       return "timed out - nothing answered";
+        case WSAECONNREFUSED:    return "connection refused - nothing listening";
+        case WSAEHOSTDOWN:       return "host is down";
+        case WSAEHOSTUNREACH:    return "no route to host";
+        case WSAEWOULDBLOCK:     return "would block";
+        default:                 return "see winsock error list";
+    }
+}
+
+BOOL connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, DWORD timeout_ms, int *out_error)
 {
     u_long non_blocking = 1;
     u_long blocking = 0;
-    if (ioctlsocket(s, FIONBIO, &non_blocking) == SOCKET_ERROR) return FALSE;
+    if (out_error) *out_error = 0;
+    if (ioctlsocket(s, FIONBIO, &non_blocking) == SOCKET_ERROR) {
+        if (out_error) *out_error = WSAGetLastError();
+        return FALSE;
+    }
 
     BOOL connected = FALSE;
+    int err = 0;
     int rc = connect(s, addr, addrlen);
     if (rc == 0) {
         connected = TRUE;
-    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
-        fd_set write_fds, except_fds;
-        FD_ZERO(&write_fds); FD_SET(s, &write_fds);
-        FD_ZERO(&except_fds); FD_SET(s, &except_fds);
-        struct timeval tv = { (long)(timeout_ms / 1000), (long)((timeout_ms % 1000) * 1000) };
-        if (select(0, NULL, &write_fds, &except_fds, &tv) > 0) {
-            if (FD_ISSET(s, &except_fds)) {
-                connected = FALSE;
-            } else {
+    } else {
+        err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) {
+            fd_set write_fds, except_fds;
+            FD_ZERO(&write_fds); FD_SET(s, &write_fds);
+            FD_ZERO(&except_fds); FD_SET(s, &except_fds);
+            struct timeval tv = { (long)(timeout_ms / 1000), (long)((timeout_ms % 1000) * 1000) };
+            int sel = select(0, NULL, &write_fds, &except_fds, &tv);
+            if (sel > 0) {
+                // The real cause lives in SO_ERROR on both paths. Reading it is
+                // the whole point: without it a refused connect and a host that
+                // never answered are indistinguishable in the log.
                 int so_error = 0;
                 int optlen = sizeof(so_error);
-                getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&so_error, &optlen);
-                connected = (so_error == 0);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&so_error, &optlen) != 0) {
+                    so_error = 0;
+                }
+                if (FD_ISSET(s, &except_fds)) {
+                    err = so_error ? so_error : WSAECONNREFUSED;
+                    connected = FALSE;
+                } else {
+                    connected = (so_error == 0);
+                    err = connected ? 0 : so_error;
+                }
+            } else if (sel == 0) {
+                // Expired: nothing was ever reported back. This is the case that
+                // used to be reported as "WSA error 0".
+                err = WSAETIMEDOUT;
+            } else {
+                err = WSAGetLastError();
             }
         }
     }
 
     ioctlsocket(s, FIONBIO, &blocking);
+    if (out_error) *out_error = connected ? 0 : err;
     return connected;
 }
 

@@ -1014,14 +1014,19 @@ DWORD WINAPI connection_handler(LPVOID arg)
 
     // [Fixed] Bounded connect: blocking connect() burns ~21 s of SYN retries
     // on unreachable proxies while the client waits.
-    if (!connect_with_timeout(proxy_sock, (struct sockaddr *)&proxy_addr, sizeof(proxy_addr), PROXY_HANDSHAKE_TIMEOUT_MS)) {
+    int connect_error = 0;
+    if (!connect_with_timeout(proxy_sock, (struct sockaddr *)&proxy_addr, sizeof(proxy_addr), PROXY_HANDSHAKE_TIMEOUT_MS, &connect_error)) {
         // [Added] WSA error is the whole diagnosis here (WSAETIMEDOUT = the
         // proxy did not answer; WSAENETUNREACH = this machine has no route to
         // it), and it used to be discarded.
+        // [Fixed] It is now the real SO_ERROR from the failed connect instead
+        // of WSAGetLastError() read after connect_with_timeout() had already
+        // consumed it - which is why this line always said "WSA error 0".
         log_message_throttled(NR_THROTTLE_CONNECT_FAIL, 5000,
-            "Dropped connection to %s:%u: cannot reach proxy %s:%u (WSA error %d)",
+            "Dropped connection to %s:%u: cannot reach proxy %s:%u (WSA error %d: %s)",
             dest_str, (unsigned)dest_port, selected_proxy_config.proxy_ip,
-            (unsigned)selected_proxy_config.proxy_port, WSAGetLastError());
+            (unsigned)selected_proxy_config.proxy_port,
+            connect_error, wsa_error_text(connect_error));
         closesocket(client_sock); closesocket(proxy_sock); return 0;
     }
     EnableKeepAlive(proxy_sock);
@@ -1033,12 +1038,18 @@ DWORD WINAPI connection_handler(LPVOID arg)
         result = http_connect_with_config(proxy_sock, family, dest_addr, dest_port, &selected_proxy_config);
 
     if (result != 0) {
+        // [Fixed] The result is no longer a flat -1: for SOCKS5 it is the REP
+        // code the proxy sent (REP=4 "host unreachable" means the proxy's own
+        // upstream has no route - a phone/cellular problem, not a proxy
+        // problem), and socks5_result_text() spells it out.
         log_message_throttled(NR_THROTTLE_HANDSHAKE_FAIL, 5000,
-            "Dropped connection to %s:%u: %s handshake with proxy %s:%u failed (result=%d)",
+            "Dropped connection to %s:%u: %s handshake with proxy %s:%u failed (result=%d, %s)",
             dest_str, (unsigned)dest_port,
             selected_proxy_config.proxy_type == PROXY_TYPE_SOCKS5 ? "SOCKS5" : "HTTP",
             selected_proxy_config.proxy_ip,
-            (unsigned)selected_proxy_config.proxy_port, result);
+            (unsigned)selected_proxy_config.proxy_port, result,
+            selected_proxy_config.proxy_type == PROXY_TYPE_SOCKS5
+                ? socks5_result_text(result) : "proxy refused CONNECT");
         closesocket(client_sock); closesocket(proxy_sock); return 0;
     }
 
@@ -1053,6 +1064,14 @@ DWORD WINAPI connection_handler(LPVOID arg)
 
     c1->from_socket = client_sock; c1->to_socket = proxy_sock;
     c2->from_socket = proxy_sock; c2->to_socket = client_sock;
+    // [Added] Carried into the relay threads so a stall can name its target.
+    // c1 is client -> proxy (upload), c2 is proxy -> client (download).
+    strncpy(c1->dest, dest_str, sizeof(c1->dest) - 1);
+    c1->dest[sizeof(c1->dest) - 1] = '\0';
+    c1->downlink = FALSE;
+    strncpy(c2->dest, dest_str, sizeof(c2->dest) - 1);
+    c2->dest[sizeof(c2->dest) - 1] = '\0';
+    c2->downlink = TRUE;
 
     // [Added] Register the pair so Stop() can shutdown() these sockets and
     // unblock both transfer directions. Registration is refused once Stop has
@@ -1082,22 +1101,95 @@ DWORD WINAPI connection_handler(LPVOID arg)
     return 0;
 }
 
+// [Added] Relay stall diagnostics.
+//
+// Why this exists: once the handshake succeeds both SO_RCVTIMEO and
+// SO_SNDTIMEO are set to infinite, so an established relay is a pure
+// recv -> send mover that never writes a log line. A flow whose far end goes
+// dark (carrier re-binding the PDN, a proxy socket dying) therefore blocks in
+// recv() indefinitely and the ONLY symptom is the client stalling - which is
+// why "the video keeps buffering" could not be told apart from "the video is
+// fine" without an external probe running next to it.
+//
+// A 1 s select() before each recv() costs nothing measurable and turns that
+// silence into two lines: one when the flow stops moving bytes, one when it
+// resumes (with the duration, which is the number that explains a drained
+// client buffer).
+//
+// Only flows that have already moved RELAY_STALL_MIN_BYTES are reported, so
+// HTTP keep-alive, SSE and idle browser sockets - the flows that are SUPPOSED
+// to be quiet - stay out of the log. This is a log-only change: nothing here
+// closes, throttles or otherwise alters the connection.
+#define RELAY_POLL_MS         1000
+#define RELAY_STALL_LOG_MS    5000
+#define RELAY_STALL_MIN_BYTES (128UL * 1024UL)
+
 DWORD WINAPI transfer_handler(LPVOID arg)
 {
     TRANSFER_CONFIG *config = (TRANSFER_CONFIG *)arg;
     SOCKET from = config->from_socket;
     SOCKET to = config->to_socket;
+    // Copy before free(): the diagnostics below outlive the config struct.
+    char dest[64];
+    BOOL downlink = config->downlink;
+    memcpy(dest, config->dest, sizeof(dest));
+    dest[sizeof(dest) - 1] = '\0';
     char *buf = (char*)malloc(TRANSFER_BUF_SIZE);
     free(config);
     if (!buf) return 0;
 
+    unsigned long moved = 0;
+    DWORD last_progress = GetTickCount();
+    BOOL stalled = FALSE;
+    DWORD stall_started = 0;
+
     while (TRUE) {
+        fd_set read_fds;
+        struct timeval tv;
+        FD_ZERO(&read_fds);
+        FD_SET(from, &read_fds);
+        tv.tv_sec = RELAY_POLL_MS / 1000;
+        tv.tv_usec = (RELAY_POLL_MS % 1000) * 1000;
+
+        int ready = select(0, &read_fds, NULL, NULL, &tv);
+        if (ready == SOCKET_ERROR) {
+            shutdown(from, SD_BOTH); shutdown(to, SD_BOTH);
+            break;
+        }
+        if (ready == 0) {
+            // One second with nothing to read. The relay is still up; the flow
+            // is not. Report it once per stall, and only for flows that were
+            // actually moving data.
+            DWORD idle_ms = GetTickCount() - last_progress;
+            if (!stalled && moved >= RELAY_STALL_MIN_BYTES && idle_ms >= RELAY_STALL_LOG_MS) {
+                stalled = TRUE;
+                stall_started = last_progress;
+                log_message_throttled(NR_THROTTLE_RELAY_STALL, 5000,
+                    "Relay stalled %lus on %s: %s (moved %lu KB before it stopped)",
+                    (unsigned long)(idle_ms / 1000), downlink ? "download" : "upload",
+                    dest, moved / 1024);
+            }
+            continue;
+        }
+
         int len = recv(from, buf, TRANSFER_BUF_SIZE, 0);
         if (len <= 0) {
             shutdown(from, SD_RECEIVE);
             shutdown(to, SD_SEND);
             break;
         }
+        if (stalled) {
+            stalled = FALSE;
+            log_message_throttled(NR_THROTTLE_RELAY_RESUME, 5000,
+                "Relay resumed after %lus on %s: %s",
+                (unsigned long)((GetTickCount() - stall_started) / 1000),
+                downlink ? "download" : "upload", dest);
+        }
+        last_progress = GetTickCount();
+        // Saturating add: the counter is only a diagnostic, but it must not
+        // wrap on a long download (a wrapped value would read as "barely any
+        // data moved" and hide the stall behind the min-bytes gate).
+        if (moved < 0xFFFFF000UL) moved += (unsigned long)len;
         int sent = 0;
         while (sent < len) {
             int n = send(to, buf + sent, len - sent, 0);

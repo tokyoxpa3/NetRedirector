@@ -12,6 +12,34 @@ int recv_n(SOCKET s, unsigned char *buf, int n)
     return 0;
 }
 
+// Names for the SOCKS5 REP codes (RFC 1928 §6). Static strings only: this is
+// called from every connection_handler thread, so it must not format into a
+// shared buffer.
+static const char *const SOCKS5_REP_TEXT[9] = {
+    "ok",
+    "REP=1 (general failure)",
+    "REP=2 (connection not allowed by ruleset)",
+    "REP=3 (network unreachable)",
+    "REP=4 (host unreachable)",
+    "REP=5 (connection refused)",
+    "REP=6 (TTL expired)",
+    "REP=7 (command not supported)",
+    "REP=8 (address type not supported)",
+};
+
+const char *socks5_result_text(int result)
+{
+    if (result > 0 && result <= 8) return SOCKS5_REP_TEXT[result];
+    switch (result) {
+        case SOCKS5_RESULT_OK:        return "ok";
+        case SOCKS5_RESULT_IO:        return "proxy closed the tunnel during the handshake";
+        case SOCKS5_RESULT_METHOD:    return "proxy accepted none of the offered auth methods";
+        case SOCKS5_RESULT_AUTH:      return "proxy rejected the username/password";
+        case SOCKS5_RESULT_MALFORMED: return "malformed SOCKS5 reply from the proxy";
+        default:                      return "unrecognised handshake result";
+    }
+}
+
 int socks5_connect_with_config(SOCKET s, int family, const UINT8 *dest_addr, UINT16 dest_port, const PROXY_CONFIG* proxy_config)
 {
     // Auth sub-negotiation needs 3 + 255 (user) + 255 (pass) = 513 bytes max
@@ -24,23 +52,23 @@ int socks5_connect_with_config(SOCKET s, int family, const UINT8 *dest_addr, UIN
         buf[1] = 0x02; // Methods count
         buf[2] = SOCKS5_AUTH_NONE;
         buf[3] = 0x02; // User/Pass
-        if (send(s, (char*)buf, 4, 0) != 4) return -1;
+        if (send(s, (char*)buf, 4, 0) != 4) return SOCKS5_RESULT_IO;
     } else {
         buf[1] = 0x01;
         buf[2] = SOCKS5_AUTH_NONE;
-        if (send(s, (char*)buf, 3, 0) != 3) return -1;
+        if (send(s, (char*)buf, 3, 0) != 3) return SOCKS5_RESULT_IO;
     }
 
-    if (recv_n(s, buf, 2) != 0) return -1;
-    if (buf[0] != SOCKS5_VERSION) return -1;
+    if (recv_n(s, buf, 2) != 0) return SOCKS5_RESULT_IO;
+    if (buf[0] != SOCKS5_VERSION) return SOCKS5_RESULT_MALFORMED;
 
     // Handle Auth
     if (buf[1] == 0x02) {
-        if (!use_auth) return -1;
+        if (!use_auth) return SOCKS5_RESULT_METHOD;
         size_t user_len = strlen(proxy_config->username);
         size_t pass_len = strlen(proxy_config->password);
         if (user_len > 255 || pass_len > 255 ||
-            3 + user_len + pass_len > sizeof(buf)) return -1;
+            3 + user_len + pass_len > sizeof(buf)) return SOCKS5_RESULT_MALFORMED;
 
         buf[0] = 0x01;
         buf[1] = (unsigned char)user_len;
@@ -48,12 +76,12 @@ int socks5_connect_with_config(SOCKET s, int family, const UINT8 *dest_addr, UIN
         buf[2 + user_len] = (unsigned char)pass_len;
         memcpy(&buf[3 + user_len], proxy_config->password, pass_len);
 
-        if (send(s, (char*)buf, (int)(3 + user_len + pass_len), 0) != (int)(3 + user_len + pass_len)) return -1;
+        if (send(s, (char*)buf, (int)(3 + user_len + pass_len), 0) != (int)(3 + user_len + pass_len)) return SOCKS5_RESULT_IO;
 
-        if (recv_n(s, buf, 2) != 0) return -1;
-        if (buf[0] != 0x01 || buf[1] != 0x00) return -1; // Auth failed
+        if (recv_n(s, buf, 2) != 0) return SOCKS5_RESULT_IO;
+        if (buf[0] != 0x01 || buf[1] != 0x00) return SOCKS5_RESULT_AUTH; // Auth failed
     } else if (buf[1] != SOCKS5_AUTH_NONE) {
-        return -1;
+        return SOCKS5_RESULT_METHOD;
     }
 
     // Send Connect Command.
@@ -93,7 +121,7 @@ int socks5_connect_with_config(SOCKET s, int family, const UINT8 *dest_addr, UIN
         len = 10;
     }
 
-    if (send(s, (char*)buf, len, 0) != len) return -1;
+    if (send(s, (char*)buf, len, 0) != len) return SOCKS5_RESULT_IO;
 
     // Read reply (variable length based on ATYP).
     // The tail is read back into `buf`, which overwrites the 4-byte header we
@@ -103,8 +131,13 @@ int socks5_connect_with_config(SOCKET s, int family, const UINT8 *dest_addr, UIN
     // request we had just built (the domain length), so the second recv asked
     // for name_len + 2 bytes on top of the 3 already consumed -> the handshake
     // swallowed 2 bytes of the tunnelled payload (TLS ClientHello truncated).
-    if (recv_n(s, buf, 4) != 0) return -1;
-    if (buf[0] != SOCKS5_VERSION || buf[1] != 0x00) return -1;
+    if (recv_n(s, buf, 4) != 0) return SOCKS5_RESULT_IO;
+    if (buf[0] != SOCKS5_VERSION) return SOCKS5_RESULT_MALFORMED;
+    // REP != 0 is the proxy answering. Pass the code through instead of
+    // flattening it to -1: REP=4 (host unreachable) means the proxy's own
+    // upstream has no route, which is a different problem from the proxy
+    // closing the tunnel, and the log has to be able to say which.
+    if (buf[1] != 0x00) return (int)buf[1];
 
     int reply_rest;
     if (buf[3] == SOCKS5_ATYP_IPV4) {
@@ -112,15 +145,15 @@ int socks5_connect_with_config(SOCKET s, int family, const UINT8 *dest_addr, UIN
     } else if (buf[3] == SOCKS5_ATYP_IPV6) {
         reply_rest = 16 + 2;
     } else if (buf[3] == SOCKS5_ATYP_DOMAIN) {
-        if (recv_n(s, buf, 1) != 0) return -1;    // BND.ADDR length byte
+        if (recv_n(s, buf, 1) != 0) return SOCKS5_RESULT_IO;    // BND.ADDR length byte
         reply_rest = (int)buf[0] + 2;             // domain + BND.PORT
     } else {
-        return -1;                                // reserved ATYP: malformed
+        return SOCKS5_RESULT_MALFORMED;           // reserved ATYP
     }
-    if (reply_rest > (int)sizeof(buf)) return -1;
-    if (recv_n(s, buf, reply_rest) != 0) return -1;
+    if (reply_rest > (int)sizeof(buf)) return SOCKS5_RESULT_MALFORMED;
+    if (recv_n(s, buf, reply_rest) != 0) return SOCKS5_RESULT_IO;
 
-    return 0;
+    return SOCKS5_RESULT_OK;
 }
 
 int http_connect_with_config(SOCKET s, int family, const UINT8 *dest_addr, UINT16 dest_port, const PROXY_CONFIG* proxy_config)
@@ -264,7 +297,8 @@ UDP_ASSOCIATION* establish_udp_associate_with_config(const PROXY_CONFIG* proxy_c
     }
 
     // [Fixed] Bounded connect (blocking connect burns ~21 s on SYN retries)
-    if (!connect_with_timeout(tcp_sock, (struct sockaddr *)&socks_addr, sizeof(socks_addr), UDP_ASSOC_TIMEOUT_MS)) {
+    // NULL: the UDP path logs its own failure text and does not need SO_ERROR.
+    if (!connect_with_timeout(tcp_sock, (struct sockaddr *)&socks_addr, sizeof(socks_addr), UDP_ASSOC_TIMEOUT_MS, NULL)) {
         closesocket(tcp_sock);
         return NULL;
     }

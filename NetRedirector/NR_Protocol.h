@@ -14,6 +14,22 @@
 #define SOCKS5_ATYP_IPV6 0x04
 #define SOCKS5_AUTH_NONE 0x00
 
+// Handshake result codes.
+//
+// socks5_connect_with_config() returns 0 on success and one of the values
+// below otherwise. Positive values are the SOCKS5 REP code the proxy itself
+// sent back, passed through verbatim: REP=4 ("host unreachable") is the proxy
+// saying its own upstream has no route, which is a completely different
+// diagnosis from a bare close and used to be reported as the same -1.
+#define SOCKS5_RESULT_OK          0
+#define SOCKS5_RESULT_IO         -1  // send/recv failed: proxy closed the tunnel
+#define SOCKS5_RESULT_METHOD     -2  // proxy rejected every auth method offered
+#define SOCKS5_RESULT_AUTH       -3  // proxy rejected the username/password
+#define SOCKS5_RESULT_MALFORMED  -4  // reply was not valid SOCKS5
+
+// Human-readable form of a socks5_connect_with_config() result, for logs.
+const char *socks5_result_text(int result);
+
 // Protocol Implementations
 int socks5_connect_with_config(SOCKET s, int family, const UINT8 *dest_addr, UINT16 dest_port, const PROXY_CONFIG* proxy_config);
 int http_connect_with_config(SOCKET s, int family, const UINT8 *dest_addr, UINT16 dest_port, const PROXY_CONFIG* proxy_config);

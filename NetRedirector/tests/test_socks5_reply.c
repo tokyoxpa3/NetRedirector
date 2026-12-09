@@ -161,7 +161,56 @@ int main(void) {
         WaitForSingleObject(th, 5000);
         CloseHandle(th);
         closesocket(srv);
-        CHECK(rc == -1, "保留 ATYP (0x02): 回覆被拒, 不當成功");
+        CHECK(rc == SOCKS5_RESULT_MALFORMED, "保留 ATYP (0x02): 回覆被拒, 不當成功");
+    }
+
+    // REP 碼必須原樣透傳, 不可壓成 -1。
+    //
+    // 動機 (2026-12-09): 舊版只要 buf[1] != 0 就 return -1, 於是「代理回報
+    // host unreachable (REP=4)」與「代理直接把連線關掉」在日誌裡長得一模一樣,
+    // 兩者其實是完全不同的診斷 (前者是代理自己的上游沒路, 後者是代理行程死掉)。
+    // 這裡用 loopback 假代理回 REP=4, 驗證呼叫端拿得到 4 這個數字。
+    static const UINT8 rep_unreach[] = {
+        0x05, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    {
+        SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        a.sin_port = 0;
+        bind(srv, (struct sockaddr *)&a, sizeof(a));
+        listen(srv, 1);
+        int alen = sizeof(a);
+        getsockname(srv, (struct sockaddr *)&a, &alen);
+
+        SRV_CTX ctx;
+        ctx.listen_sock = srv;
+        ctx.reply = rep_unreach;
+        ctx.reply_len = (int)sizeof(rep_unreach);
+        ctx.payload = "";
+        ctx.payload_len = 0;
+        HANDLE th = CreateThread(NULL, 0, server_thread, &ctx, 0, NULL);
+
+        SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        DWORD tmo = 3000;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tmo, sizeof(tmo));
+        int rc = -99;
+        if (connect(c, (struct sockaddr *)&a, sizeof(a)) == 0) {
+            PROXY_CONFIG cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.proxy_type = PROXY_TYPE_SOCKS5;
+            static const UINT8 dest[4] = {1, 2, 3, 4};
+            rc = socks5_connect_with_config(c, AF_INET, dest, 443, &cfg);
+        }
+        closesocket(c);
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+        closesocket(srv);
+        CHECK(rc == 4, "REP=4 原樣透傳 (不可壓成 -1)");
+        CHECK(strcmp(socks5_result_text(4), "REP=4 (host unreachable)") == 0,
+              "socks5_result_text(4) 說得出 host unreachable");
     }
 
     WSACleanup();
