@@ -878,6 +878,10 @@ DWORD WINAPI connection_handler(LPVOID arg)
     int family;
     UINT16 dest_port;
     UINT32 proxy_id = 0;
+    // [Added 2.1.4] Captured before config is freed below: this is the app's
+    // own source port (see the note at the TRANSFER_CONFIG fill), and it is
+    // what attributes a stall line to a process and to a netstat row.
+    UINT16 app_port = config->orig_dest_port;
     {
         int retries = 5;
         BOOL found = FALSE;
@@ -1066,12 +1070,36 @@ DWORD WINAPI connection_handler(LPVOID arg)
     c2->from_socket = proxy_sock; c2->to_socket = client_sock;
     // [Added] Carried into the relay threads so a stall can name its target.
     // c1 is client -> proxy (upload), c2 is proxy -> client (download).
+    //
+    // [Added 2.1.4] ...and the app that owns it. orig_dest_port is the accepted
+    // socket's peer port, which is the app's own source port: the NAT rewrite
+    // swaps the addresses but leaves both ports alone, so the relay sees
+    // "D:p -> A:relay_port" and the peer port p is the app's. Resolved once per
+    // connection, here, where the cost is negligible (the SOCKS5 handshake to
+    // the phone already costs milliseconds). A miss leaves pid 0 and an empty
+    // name; the log line then says "unknown" rather than inventing a process.
+    DWORD owner_pid = get_process_id_from_port(app_port);
+    char owner_name[48] = "";
+    if (owner_pid != 0) {
+        char owner_path[MAX_PROCESS_NAME];
+        if (get_process_name_from_pid(owner_pid, owner_path, sizeof(owner_path))) {
+            const char *base = extract_filename(owner_path);
+            if (base && base[0]) {
+                strncpy(owner_name, base, sizeof(owner_name) - 1);
+                owner_name[sizeof(owner_name) - 1] = '\0';
+            }
+        }
+    }
     strncpy(c1->dest, dest_str, sizeof(c1->dest) - 1);
     c1->dest[sizeof(c1->dest) - 1] = '\0';
     c1->downlink = FALSE;
     strncpy(c2->dest, dest_str, sizeof(c2->dest) - 1);
     c2->dest[sizeof(c2->dest) - 1] = '\0';
     c2->downlink = TRUE;
+    c1->local_port = app_port; c2->local_port = app_port;
+    c1->pid = owner_pid;       c2->pid = owner_pid;
+    memcpy(c1->process, owner_name, sizeof(c1->process));
+    memcpy(c2->process, owner_name, sizeof(c2->process));
 
     // [Added] Register the pair so Stop() can shutdown() these sockets and
     // unblock both transfer directions. Registration is refused once Stop has
@@ -1117,12 +1145,27 @@ DWORD WINAPI connection_handler(LPVOID arg)
 // client buffer).
 //
 // Only flows that have already moved RELAY_STALL_MIN_BYTES are reported, so
-// HTTP keep-alive, SSE and idle browser sockets - the flows that are SUPPOSED
-// to be quiet - stay out of the log. This is a log-only change: nothing here
-// closes, throttles or otherwise alters the connection.
+// small one-shot responses stay out of the log. This is a log-only change:
+// nothing here closes, throttles or otherwise alters the connection.
+//
+// [Changed 2.1.4] The min-bytes gate alone was not enough. A 14-hour log held
+// 2,145 "Relay stalled" lines and 1,774 of them (83%) came from ONE address
+// that moves ~194 KB and then idles exactly 5 s, over and over - a keep-alive
+// poller, not a stall. Worse, the throttle slot is global, so that poller kept
+// stealing the line from the flows that were actually stalling.
+//
+// The discriminator is the shape of the traffic, not its size: a poller idles
+// between every burst (gap ~5 s each time), a stream does not. So a flow is
+// flagged "bursty" once it has been seen arriving after a >=3 s gap twice, and
+// bursty flows stop being reported. A stream only becomes bursty after it has
+// already stalled twice, and any continuous run clears the flag again - which
+// is exactly the behaviour we want, since repeated stalls on a stream are worth
+// seeing and repeated bursts from a poller are not.
 #define RELAY_POLL_MS         1000
 #define RELAY_STALL_LOG_MS    5000
 #define RELAY_STALL_MIN_BYTES (128UL * 1024UL)
+#define RELAY_BURSTY_GAP_MS   3000   // a gap this long means "arrived in a burst"
+#define RELAY_BURSTY_MAX      2      // this many bursty arrivals => a poller
 
 DWORD WINAPI transfer_handler(LPVOID arg)
 {
@@ -1132,8 +1175,13 @@ DWORD WINAPI transfer_handler(LPVOID arg)
     // Copy before free(): the diagnostics below outlive the config struct.
     char dest[64];
     BOOL downlink = config->downlink;
+    UINT16 local_port = config->local_port;
+    UINT32 pid = config->pid;
+    char process[48];
     memcpy(dest, config->dest, sizeof(dest));
     dest[sizeof(dest) - 1] = '\0';
+    memcpy(process, config->process, sizeof(process));
+    process[sizeof(process) - 1] = '\0';
     char *buf = (char*)malloc(TRANSFER_BUF_SIZE);
     free(config);
     if (!buf) return 0;
@@ -1142,6 +1190,10 @@ DWORD WINAPI transfer_handler(LPVOID arg)
     DWORD last_progress = GetTickCount();
     BOOL stalled = FALSE;
     DWORD stall_started = 0;
+    // [Added 2.1.4] see RELAY_BURSTY_MAX: counts data arrivals that were
+    // preceded by a long idle gap; cleared by any continuous run.
+    unsigned bursty = 0;
+    const char *who = (process[0] != '\0') ? process : "unknown";
 
     while (TRUE) {
         fd_set read_fds;
@@ -1159,15 +1211,16 @@ DWORD WINAPI transfer_handler(LPVOID arg)
         if (ready == 0) {
             // One second with nothing to read. The relay is still up; the flow
             // is not. Report it once per stall, and only for flows that were
-            // actually moving data.
+            // actually moving data and are not periodic pollers.
             DWORD idle_ms = GetTickCount() - last_progress;
-            if (!stalled && moved >= RELAY_STALL_MIN_BYTES && idle_ms >= RELAY_STALL_LOG_MS) {
+            if (!stalled && bursty < RELAY_BURSTY_MAX &&
+                moved >= RELAY_STALL_MIN_BYTES && idle_ms >= RELAY_STALL_LOG_MS) {
                 stalled = TRUE;
                 stall_started = last_progress;
                 log_message_throttled(NR_THROTTLE_RELAY_STALL, 5000,
-                    "Relay stalled %lus on %s: %s (moved %lu KB before it stopped)",
+                    "Relay stalled %lus on %s: %s:%u [%s pid=%lu] (moved %lu KB before it stopped)",
                     (unsigned long)(idle_ms / 1000), downlink ? "download" : "upload",
-                    dest, moved / 1024);
+                    dest, (unsigned)local_port, who, (unsigned long)pid, moved / 1024);
             }
             continue;
         }
@@ -1181,9 +1234,18 @@ DWORD WINAPI transfer_handler(LPVOID arg)
         if (stalled) {
             stalled = FALSE;
             log_message_throttled(NR_THROTTLE_RELAY_RESUME, 5000,
-                "Relay resumed after %lus on %s: %s",
+                "Relay resumed after %lus on %s: %s:%u [%s]",
                 (unsigned long)((GetTickCount() - stall_started) / 1000),
-                downlink ? "download" : "upload", dest);
+                downlink ? "download" : "upload", dest, (unsigned)local_port, who);
+        }
+        // [Added 2.1.4] Classify the gap that preceded this arrival. A poller
+        // shows up as a long gap every single time, so `bursty` saturates and
+        // its stalls stop being logged; a stream keeps resetting it to 0.
+        DWORD gap_ms = GetTickCount() - last_progress;
+        if (gap_ms >= RELAY_BURSTY_GAP_MS) {
+            if (bursty < RELAY_BURSTY_MAX) bursty++;
+        } else {
+            bursty = 0;
         }
         last_progress = GetTickCount();
         // Saturating add: the counter is only a diagnostic, but it must not

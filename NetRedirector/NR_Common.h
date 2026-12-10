@@ -209,6 +209,16 @@ typedef struct {
     // for the proxy->client direction, which is the one a download stalls on.
     char dest[64];
     BOOL downlink;
+    // [Added 2.1.4] Attribution. A stall line that only names the destination
+    // cannot answer "which app stalled" - and that is the first question when
+    // the same CDN node is used by a video player, a browser and a poller at
+    // once. local_port is the app's own source port (the accepted socket's peer
+    // port; the NAT rewrite keeps it and swaps only the addresses), so it also
+    // identifies the flow inside netstat. pid/process are 0/"" when the owner
+    // could not be resolved - attribution is best-effort, never guessed.
+    UINT16 local_port;
+    UINT32 pid;
+    char process[48];
 } TRANSFER_CONFIG;
 
 // Logged Connection for Deduplication

@@ -56,6 +56,17 @@ DWORD get_process_id_from_udp_connection(UINT32 src_ip, UINT16 src_port);
 DWORD get_process_id_from_connection6(const UINT8 *src_ip6, UINT16 src_port,
                                       const UINT8 *dest_ip6, UINT16 dest_port);
 DWORD get_process_id_from_udp_connection6(const UINT8 *src_ip6, UINT16 src_port);
+
+// [Added] Local-port-only owner lookup, for attribution in the relay threads.
+//
+// Why it exists: a relay thread only knows the app's source port (the accepted
+// socket's peer port) and the original destination - not the app's local
+// address, which get_process_id_from_connection() requires as part of its key.
+// Scanning by local port alone is ambiguous in principle (two sockets can share
+// a port on different local addresses), so this returns 0 unless exactly one
+// distinct live pid owns the port. A miss only costs attribution in a log line.
+DWORD get_process_id_from_port(UINT16 local_port);
+
 BOOL get_process_name_from_pid(DWORD pid, char *name, DWORD name_size);
 void clear_pid_cache(void);
 

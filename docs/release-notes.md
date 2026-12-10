@@ -1,92 +1,76 @@
-# NetRedirector v2.1.3
+# NetRedirector v2.1.4
 
-## 自動更新「下載完成卻換不上」的修復
+## 停滯日誌：從 2,145 行噪音變成幾十行可歸因的證據
 
-v2.1.2 發佈後立刻踩到：點「更新重啟」會產生 `IntegratedApp.dist.new`，但重啟後
-**仍是舊版**，`.new` 原封不動留在那裡。
+v2.1.2 把「轉發停滯」變成可見的日誌行之後，新的問題是**它太多話了**。
 
-日誌只有這幾行，而且每次**剛好卡 15 秒**：
+一份 14 小時的 `NetRedirector.engine.log`：
 
 ```
-12:54:38  app exited
-12:54:47  old cleared
-12:55:02  swap ok=False     ← 15 次重試全失敗
+總行數   Relay stalled 2,145 行
+其中     1,774 行（83%）來自同一台 43.169.32.91
+模式     每 5 秒搬 ~194 KB，然後閒置，然後再搬
 ```
 
-三個缺陷疊在一起，任何一個單獨修都修不好。
+那不是卡頓，是 keep-alive 輪詢。而節流槽是**全域共用**的（每 5 秒只能印一行），
+於是這條輪詢一直搶走額度，真正卡住的那條 flow 反而被吞掉 ——
+「日誌很多」與「日誌有用」在這裡正好是反的。
 
 ---
 
-## 一、只等「進程消失」，沒等「exe 解鎖」
+## 一、用「形狀」而不是「大小」分辨串流與輪詢
 
-舊腳本是這樣等的：
+原本的門檻是「這條 flow 至少搬過 128 KB」。輪詢每 5 秒搬 194 KB，輕鬆過關。
 
-```powershell
-while (Get-Process -Name $ExeName) { Start-Sleep 1 }
-```
+真正能分辨兩者的是**流量形狀**：輪詢每一次都是在「一段長安靜」之後才送資料，
+串流不是。所以現在記錄「這次資料是在多長的安靜之後到的」：
 
-`Get-Process` 回空**不代表 exe 檔案可寫**。Defender、Search Indexer 在進程退出後
-仍持有 exe 的映像數秒，這段時間去 rename 整個目錄，Windows 直接回 `ACCESS_DENIED`。
+- 安靜 ≥ 3 秒才到的 → `bursty` 計數 +1
+- 連續有資料（安靜 < 3 秒）→ `bursty` 歸零
+- `bursty` 達到 2 → 這條 flow 判定為輪詢，**不再回報停滯**
 
-**這也是這個 bug 特別難查的原因**：用 `handle.exe` 去查是誰鎖著，會得到
-`No matching handles found` —— 因為那**不是句柄，而是 image section**，
-句柄工具看不見。⇒ **「查不到句柄」不等於「沒人鎖」。**
-
-**修法**：進程消失後，用**獨佔方式實際試開 exe**，開得動才算解鎖，最多等 30 秒。
-
-```powershell
-$fs = [System.IO.File]::Open($Exe, 'Open', 'ReadWrite', 'None')
-```
-
-這是唯一可靠的判據。
+效果：輪詢 flow 最多印 1~2 行就閉嘴；串流即使反覆卡住也照樣每次都印
+（中間只要有一小段連續資料就把計數清掉）。判定完全在轉發執行緒的區域變數裡，
+沒有新增全域表、沒有鎖、沒有 TTL。
 
 ---
 
-## 二、錯誤被完全吞掉
+## 二、每一行都說得出「是誰」
 
-```powershell
-$ErrorActionPreference = 'SilentlyContinue'
-Rename-Item $Dist $OldDir -Force -ErrorAction SilentlyContinue
+舊行只有目標位址：
+
+```
+Relay stalled 7s on download: 43.169.32.91 (moved 2048 KB before it stopped)
 ```
 
-真實原因（拒絕存取？目標已存在？路徑不存在？）全部消失，日誌只剩 `swap ok=False`。
-**報了失敗卻不報原因，這本身就是缺陷。**
+同一個 CDN 節點同時被播放器、瀏覽器、輪詢器使用時，這行等於沒有資訊。
+現在補上 **行程名 / PID / 本機埠**：
 
-**修法**：
+```
+Relay stalled 7s on download: 43.169.32.91:443 [chrome.exe pid=11824] (moved 2048 KB before it stopped)
+```
 
-- 改用 `[System.IO.Directory]::Move()` + `try/catch`，把真實訊息寫進日誌。
-  （順帶一提：`Rename-Item` 對被鎖的目錄會誤報「找不到路徑」，
-  `Directory.Move` 才正確報「拒絕存取路徑」——診斷一律用 .NET 版。）
-- 失敗時**逐個檔案試開**，把「到底哪個檔案還被鎖」寫進日誌。
+行程是怎麼找回來的：relay 端只拿得到「應用程式的來源埠」——NAT 改寫交換的是
+位址，兩個埠都原封不動，所以 relay 看到的是 `D:p → A:relay_port`，peer 的埠
+`p` 就是應用程式自己的。既有的查詢函式都以 `(本機位址, 本機埠)` 為鍵，拿不到
+位址就查不動，因此新增 `get_process_id_from_port()`：先用既有的 socket 事件
+映射表（本來就是埠為鍵、查不到就回 0），再退回掃 TCP 表，而且**只有在該埠
+恰好屬於唯一一個 pid 時才回答**，兩個 pid 共用一個埠就回 0。
 
----
-
-## 三、給下一次埋的地雷：CWD 鎖
-
-重啟時用的是 `$psi.WorkingDirectory = $Dist`。只要進程的**當前工作目錄**在 dist 裡，
-該目錄就無法 rename —— 而 **CWD 同樣不是句柄，`handle.exe` 一樣查不到**。
-
-就算前兩個修好了，下一次更新還會再中一次。
-
-**修法**：`WorkingDirectory` 改成 dist 的**父目錄**。
+查不到就寫 `unknown`，不猜。這行的用途是歸因，不是保證。
 
 ---
 
-## 其他
+## 三、順帶把「等不到」的時間縮短
 
-- 重試次數 15 → 20。
-- 失敗時額外記錄三個目錄的存在狀態（`dist` / `new` / `old`），讓下次的日誌能直接定位。
+續傳的單次讀取逾時一直是 15 秒，而播放器端等待上限也是 15 秒
+（`WAIT_MAX_MS`）—— 兩者一樣長，等於「永遠剛好來不及」。這條在桌面版
+（HGTV）那一側一起改成 5 秒，配合 5G Proxy Pro 1.8.7 的 3 秒黑洞判定，
+死連線不再需要空等。
 
-## 測試
+---
 
-- 產生的 PowerShell 腳本**純 ASCII**（0 個非 ASCII 字元）—— 這是硬性要求，
-  否則 PowerShell 5.1 會把 UTF-8 誤讀成 ANSI 造成亂碼。
-- `updater.py` 語法檢查通過；四處修改以字串比對確認全部落地。
-- 六個 C 宿主測試套件仍全 **ALL PASS**（本次未動 C 程式碼）。
+## 升級
 
-## 升級方式
-
-⚠️ **這一版無法靠內建更新升上去** —— 壞掉的正是更新器本身。
-
-請直接下載本頁 zip，**完全關閉程式**後整個目錄覆蓋（保留 `config.json`、
-`vpn_history.json`）。從 2.1.3 開始，自動更新就恢復正常。
+- 直接覆蓋 `NetRedirector.dll` 或整個 `IntegratedApp.dist` 目錄即可。
+- 這次沒有動協定、沒有動規則格式、沒有動設定檔。

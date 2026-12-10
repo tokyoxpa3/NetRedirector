@@ -1160,6 +1160,64 @@ DWORD get_process_id_from_udp_connection6(const UINT8 *src_ip6, UINT16 src_port)
     return pid;
 }
 
+// === Local-port-only owner lookup (relay-thread attribution) ===
+//
+// The relay threads only know the app's source port: the accepted socket's peer
+// port is that port (the NAT rewrite keeps the source port and swaps only the
+// addresses), while the app's local address is not carried into the thread. The
+// full-key lookups above all need that address, so they cannot be reused here.
+//
+// Port-only matching is ambiguous in principle - two sockets on different local
+// addresses can share a port - so this refuses to answer unless every live row
+// carrying the port names the SAME pid. Returning 0 is harmless: the caller
+// prints "unknown" instead of a process name in a diagnostic line.
+DWORD get_process_id_from_port(UINT16 local_port) {
+    DWORD found = 0;
+    BOOL ambiguous = FALSE;
+
+    // Event-map fast path first: it is already port-keyed and fail-closed.
+    DWORD mapped = pid_map_lookup(FALSE, local_port);
+    if (mapped != 0) return mapped;
+
+    MIB_TCPTABLE_OWNER_PID *tcp_table = NULL;
+    DWORD size = 0;
+    if (GetExtendedTcpTable(NULL, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == ERROR_INSUFFICIENT_BUFFER) {
+        tcp_table = (MIB_TCPTABLE_OWNER_PID *)malloc(size);
+        if (tcp_table &&
+            GetExtendedTcpTable(tcp_table, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
+            for (DWORD i = 0; i < tcp_table->dwNumEntries; i++) {
+                const MIB_TCPROW_OWNER_PID *row = &tcp_table->table[i];
+                if (row->dwOwningPid == 0) continue;   // see scan_tcp_table_v4()
+                if (ntohs((UINT16)row->dwLocalPort) != local_port) continue;
+                if (found != 0 && found != row->dwOwningPid) { ambiguous = TRUE; break; }
+                found = row->dwOwningPid;
+            }
+        }
+        free(tcp_table);
+    }
+    if (ambiguous) return 0;   // two owners on one port: refuse to guess
+    if (found != 0) return found;
+
+    // IPv6 twin: the same app may have reached the destination over v6.
+    MIB_TCP6TABLE_OWNER_PID *tcp6 = NULL;
+    DWORD size6 = 0;
+    if (GetExtendedTcpTable(NULL, &size6, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) == ERROR_INSUFFICIENT_BUFFER) {
+        tcp6 = (MIB_TCP6TABLE_OWNER_PID *)malloc(size6);
+        if (tcp6 &&
+            GetExtendedTcpTable(tcp6, &size6, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
+            for (DWORD i = 0; i < tcp6->dwNumEntries; i++) {
+                const MIB_TCP6ROW_OWNER_PID *row = &tcp6->table[i];
+                if (row->dwOwningPid == 0) continue;
+                if (ntohs((UINT16)row->dwLocalPort) != local_port) continue;
+                if (found != 0 && found != row->dwOwningPid) { found = 0; break; }
+                found = row->dwOwningPid;
+            }
+        }
+        free(tcp6);
+    }
+    return found;
+}
+
 // === IPv6 helpers ===
 
 void addr_to_string(int family, const UINT8 *addr, char *buf, size_t size)
