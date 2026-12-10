@@ -1308,12 +1308,14 @@ def _apply_script_content():
     [string]$Log
 )
 $ErrorActionPreference = 'SilentlyContinue'
-function L([string]$m) { Add-Content -Path $Log -Value ((Get-Date -Format o) + "  " + $m) -ErrorAction SilentlyContinue }
+function L([string]$m) { Add-Content -Path $Log -Value ((Get-Date -Format o) + "  " + $m) -Encoding UTF8 -ErrorAction SilentlyContinue }
 
-L ("apply start  Dist=[" + $Dist + "] NewDir=[" + $NewDir + "] OldDir=[" + $OldDir + "] Exe=[" + $Exe + "] ExeName=[" + $ExeName + "]")
+L ("apply start  Dist=[" + $Dist + "] NewDir=[" + $NewDir + "] Exe=[" + $Exe + "]")
 
-# delete-on-reboot support: a running kernel driver locks its .sys image, so
-# leftovers are registered with MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT) instead.
+# ---------------------------------------------------------------------------
+# Native helper: a loaded kernel driver image cannot be deleted, so leftovers
+# are registered with MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT) instead.
+# ---------------------------------------------------------------------------
 $sig = @"
 using System;
 using System.Runtime.InteropServices;
@@ -1326,17 +1328,17 @@ try { Add-Type -TypeDefinition $sig -ErrorAction Stop } catch { }
 $MOVEFILE_DELAY_UNTIL_REBOOT = 0x4
 
 function Remove-Path([string]$p) {
-    if (-not (Test-Path $p)) { return $true }
+    if (-not (Test-Path -LiteralPath $p)) { return $true }
     for ($i = 0; $i -lt 10; $i++) {
-        Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue
-        if (-not (Test-Path $p)) { return $true }
+        Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $p)) { return $true }
         Start-Sleep -Seconds 1
     }
     return $false
 }
 
 function Schedule-DeleteOnReboot([string]$root) {
-    if (-not (Test-Path $root)) { return }
+    if (-not (Test-Path -LiteralPath $root)) { return }
     $items = @(Get-ChildItem -Path $root -Recurse -Force -ErrorAction SilentlyContinue)
     foreach ($it in ($items | Sort-Object { $_.FullName.Length } -Descending)) {
         [NRNative]::MoveFileEx($it.FullName, $null, $MOVEFILE_DELAY_UNTIL_REBOOT) | Out-Null
@@ -1359,7 +1361,57 @@ function Stop-WinDivert {
     return $any
 }
 
+# Returns $null when the file can be opened for exclusive write (i.e. nobody
+# holds it), otherwise the error message. This is the ONLY reliable test:
+# a process that is gone still proves nothing about a released image, and
+# handle.exe cannot see image sections at all.
+function Test-FileFree([string]$p) {
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    try {
+        $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open,
+                                     [System.IO.FileAccess]::ReadWrite,
+                                     [System.IO.FileShare]::None)
+        $fs.Close()
+        return $null
+    } catch {
+        return $_.Exception.Message
+    }
+}
+
+# The GUI reads this on the next start and shows the outcome, so a failed
+# update can never again look like "it restarted but nothing happened".
+function Write-Result([string]$status, [string]$detail) {
+    $p = Join-Path $Dist 'update_result.txt'
+    try {
+        if ($detail.Length -gt 400) { $detail = $detail.Substring(0, 400) + ' ...' }
+        $line = $status + "`t" + (Get-Date -Format o) + "`t" + $detail
+        [System.IO.File]::WriteAllText($p, $line, (New-Object System.Text.UTF8Encoding($false)))
+    } catch { }
+}
+
+function Restart-App([string]$mode) {
+    if (-not (Test-Path -LiteralPath $Exe)) {
+        L ("restart skipped  (mode=" + $mode + ", exe missing)")
+        return
+    }
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $Exe
+        # CWD must NOT be inside $Dist: a process whose current directory is
+        # there makes that directory unrenamable, and a CWD is not a handle so
+        # nothing can find it afterwards.
+        $psi.WorkingDirectory = (Split-Path -Parent $Dist)
+        $psi.UseShellExecute = $false
+        [System.Diagnostics.Process]::Start($psi) | Out-Null
+        L ("restart OK  (mode=" + $mode + ")")
+    } catch {
+        L ("restart FAIL: " + $_)
+    }
+}
+
+# ---------------------------------------------------------------------------
 # 1. wait for the app to fully exit (name without .exe)
+# ---------------------------------------------------------------------------
 $waited = 0
 while ((Get-Process -Name $ExeName -ErrorAction SilentlyContinue) -and $waited -lt 60) {
     Start-Sleep -Seconds 1
@@ -1367,131 +1419,152 @@ while ((Get-Process -Name $ExeName -ErrorAction SilentlyContinue) -and $waited -
 }
 L ("app exited (waited " + $waited + "s)")
 
-# 1b. A gone process does NOT mean a released image.
-#     Defender / Search Indexer keep the .exe image open for seconds after the
-#     process exits. During that window a rename of the dist directory fails with
-#     ACCESS_DENIED, and handle.exe reports nothing because this is an image
-#     section, not a handle. The old code only checked Get-Process, so it started
-#     swapping while the image was still held and failed all 15 retries.
-#     The only reliable test is to try opening the file for exclusive write.
+# 1b. A gone process does NOT mean a released image: Defender / Search Indexer
+#     can hold the .exe for seconds after exit. Try to open it exclusively.
 $unlockWait = 0
 for ($i = 0; $i -lt 30; $i++) {
     if (-not (Test-Path -LiteralPath $Exe)) { break }
-    $busy = $false
-    try {
-        $fs = [System.IO.File]::Open($Exe, [System.IO.FileMode]::Open,
-                                     [System.IO.FileAccess]::ReadWrite,
-                                     [System.IO.FileShare]::None)
-        $fs.Close()
-    } catch { $busy = $true }
-    if (-not $busy) { break }
+    if (-not (Test-FileFree $Exe)) { break }
     Start-Sleep -Seconds 1
     $unlockWait++
 }
 L ("exe unlock check done (waited " + $unlockWait + "s)")
 
-# 2. stop the WinDivert kernel driver so its .sys image is unlocked
+# 2. stop the WinDivert kernel driver so its .sys image is released
 Stop-WinDivert | Out-Null
 
-# 3. clear leftover old dir; if it is still locked, move it aside so it can no
-#    longer block the rename below (a stale ".old" is what caused stuck updates).
-$staleDirs = @()
-$lockedOld = $null
-if (Remove-Path $OldDir) {
-    L "old cleared"
-} else {
-    $lockedOld = $OldDir
-    Schedule-DeleteOnReboot $lockedOld
-    $stale = $OldDir + ".stale." + (Get-Date -Format 'yyyyMMddHHmmss')
-    Rename-Item $OldDir $stale -Force -ErrorAction SilentlyContinue
-    if (Test-Path $stale) {
-        $staleDirs += $stale
-        $lockedOld = $stale
-        L ("old locked; moved aside to [" + $stale + "]")
-    } else {
-        $OldDir = $OldDir + "." + (Get-Date -Format 'yyyyMMddHHmmss')
-        L ("old locked and could not be moved; swap target=[" + $OldDir + "]")
-    }
+# ---------------------------------------------------------------------------
+# 3. Collect the new package file list.
+#
+#    WHY THIS IS A COPY AND NOT A DIRECTORY SWAP:
+#    the old code renamed IntegratedApp.dist -> .old and .new -> dist. That is
+#    atomic and clean, but it needs the *directory itself* to be renamable, and
+#    on real machines that fails with ERROR_ACCESS_DENIED for reasons that no
+#    handle tool can find (a stale image section / filter lock on the directory
+#    object). Renaming every file and subdirectory inside the same directory
+#    still works, so the update is applied file by file instead. Nothing about
+#    the directory has to be renamable any more.
+# ---------------------------------------------------------------------------
+if (-not (Test-Path -LiteralPath $NewDir)) {
+    L "ABORT: new package directory is missing"
+    Write-Result 'FAIL' 'new package directory missing'
+    Restart-App 'abort'
+    L "apply done"
+    exit 1
 }
 
-# 4. swap: Dist -> OldDir, NewDir -> Dist. Success means NewDir is consumed and
-#    Dist exists, NOT merely that some exe is present (the old one always was).
-#    Directory.Move is used instead of Rename-Item because it reports the real
-#    reason (ACCESS_DENIED vs path-in-use) in a catchable exception; the old
-#    -ErrorAction SilentlyContinue threw that away and left only "swap ok=False".
-$ok = $false
-$lastErr = ''
-for ($i = 0; $i -lt 20 -and -not $ok; $i++) {
-    if ((Test-Path -LiteralPath $Dist) -and (Test-Path -LiteralPath $NewDir) -and -not (Test-Path -LiteralPath $OldDir)) {
-        try { [System.IO.Directory]::Move($Dist, $OldDir) }
-        catch { $lastErr = $_.Exception.Message; L ("dist->old FAILED: " + $lastErr) }
-    }
-    if ((Test-Path -LiteralPath $NewDir) -and -not (Test-Path -LiteralPath $Dist)) {
-        try { [System.IO.Directory]::Move($NewDir, $Dist) }
-        catch { $lastErr = $_.Exception.Message; L ("new->dist FAILED: " + $lastErr) }
-    }
-    if ((-not (Test-Path -LiteralPath $NewDir)) -and (Test-Path -LiteralPath $Dist) -and (Test-Path -LiteralPath $Exe)) {
-        $ok = $true
-    } else {
-        Start-Sleep -Seconds 1
-    }
+$files = @(Get-ChildItem -Path $NewDir -Recurse -File -Force -ErrorAction SilentlyContinue)
+L ("new package files: " + $files.Count)
+if ($files.Count -eq 0) {
+    L "ABORT: new package is empty"
+    Write-Result 'FAIL' 'new package empty'
+    Restart-App 'abort'
+    L "apply done"
+    exit 1
 }
-L ("swap ok=" + $ok + " lastErr=[" + $lastErr + "]")
 
-# 4b. On failure, record WHICH file is still held. Without this the next run has
-#     nothing to go on but "swap ok=False", which is what made this bug opaque.
-if (-not $ok) {
-    L ("state: dist=" + (Test-Path -LiteralPath $Dist) + " new=" + (Test-Path -LiteralPath $NewDir) + " old=" + (Test-Path -LiteralPath $OldDir))
-    foreach ($f in @('IntegratedApp.exe','WinDivert.dll','WinDivert64.sys','NetRedirector.dll')) {
-        $p = Join-Path $Dist $f
-        if (-not (Test-Path -LiteralPath $p)) { continue }
+# Runtime data must never be overwritten by a package.
+$protectedNames = @('config.json', 'vpn_history.json', 'update_result.txt')
+
+# ---------------------------------------------------------------------------
+# 4. Pre-flight: every target must be writable BEFORE anything is touched.
+#    This is what makes the copy safe - a locked file aborts the update with
+#    the file name in the log instead of leaving a half-copied install.
+# ---------------------------------------------------------------------------
+$locked = @()
+for ($attempt = 0; $attempt -lt 8; $attempt++) {
+    $locked = @()
+    foreach ($f in $files) {
+        $rel = $f.FullName.Substring($NewDir.Length).TrimStart('\')
+        if ($protectedNames -contains (Split-Path -Leaf $rel)) { continue }
+        $target = Join-Path $Dist $rel
+        $err = Test-FileFree $target
+        if ($err) { $locked += ($rel + "  (" + $err + ")") }
+    }
+    if ($locked.Count -eq 0) { break }
+    Start-Sleep -Seconds 1
+}
+if ($locked.Count -gt 0) {
+    L ("ABORT: " + $locked.Count + " target file(s) still locked after preflight")
+    foreach ($l in $locked) { L ("  locked: " + $l) }
+    Write-Result 'FAIL' ('locked: ' + ($locked -join ' | '))
+    Restart-App 'abort'
+    L "apply done"
+    exit 1
+}
+L "preflight ok"
+
+# ---------------------------------------------------------------------------
+# 5. Copy. The executable goes LAST so an interruption cannot leave a new exe
+#    next to old libraries.
+# ---------------------------------------------------------------------------
+$exeLeaf = Split-Path -Leaf $Exe
+$ordered = @($files | Where-Object { $_.Name -ne $exeLeaf }) +
+           @($files | Where-Object { $_.Name -eq $exeLeaf })
+$copied = 0
+$failed = @()
+foreach ($f in $ordered) {
+    $rel = $f.FullName.Substring($NewDir.Length).TrimStart('\')
+    if ($protectedNames -contains (Split-Path -Leaf $rel)) {
+        L ("skipped (protected): " + $rel)
+        continue
+    }
+    $target = Join-Path $Dist $rel
+    $dir = Split-Path -Parent $target
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $done = $false
+    for ($i = 0; $i -lt 3; $i++) {
         try {
-            $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open,
-                                         [System.IO.FileAccess]::ReadWrite,
-                                         [System.IO.FileShare]::None)
-            $fs.Close()
-        } catch { L ("still locked: " + $f + " -> " + $_.Exception.Message) }
+            Copy-Item -LiteralPath $f.FullName -Destination $target -Force -ErrorAction Stop
+            $done = $true
+            break
+        } catch {
+            Start-Sleep -Milliseconds 300
+        }
     }
+    if ($done) { $copied++ } else { $failed += $rel }
 }
+L ("copied " + $copied + " / " + $files.Count + " files, failed=" + $failed.Count)
+foreach ($x in $failed) { L ("  copy failed: " + $x) }
 
-# 5. preserve runtime data (config, vpn history)
-foreach ($f in @('config.json','vpn_history.json')) {
-    $src = Join-Path $OldDir $f
-    if ((Test-Path $src) -and (Test-Path $Dist)) { Copy-Item $src (Join-Path $Dist $f) -Force -ErrorAction SilentlyContinue }
-}
-L "config preserved"
+# ---------------------------------------------------------------------------
+# 6. Verify by hash. "swap ok=True" used to mean nothing; the only meaningful
+#    success test is that the executable on disk is byte-identical to the one
+#    in the package.
+# ---------------------------------------------------------------------------
+$srcExe = Join-Path $NewDir $exeLeaf
+$srcHash = ''
+$dstHash = ''
+try { $srcHash = (Get-FileHash -LiteralPath $srcExe -Algorithm SHA256 -ErrorAction Stop).Hash } catch { }
+try { $dstHash = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256 -ErrorAction Stop).Hash } catch { }
+$verified = ($srcHash -ne '' -and $srcHash -eq $dstHash)
+L ("verify exe hash: " + $verified + " src=" + $srcHash + " dst=" + $dstHash)
 
-# 6. relaunch the app (fall back to the existing install if the swap failed)
-if (Test-Path $Exe) {
+if ($verified -and $failed.Count -eq 0) {
+    Write-Result 'OK' ('files=' + $copied + ' sha256=' + $dstHash)
+    $stamp = Join-Path $Dist 'update_stamp.txt'
     try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $Exe
-        # CWD must NOT be inside $Dist: while any process has its current
-        # directory there, that directory cannot be renamed, and handle.exe shows
-        # nothing because a CWD is not a handle. Setting it to the dist folder
-        # (the old behaviour) planted a silent trap for the NEXT update.
-        $psi.WorkingDirectory = (Split-Path -Parent $Dist)
-        $psi.UseShellExecute = $false
-        [System.Diagnostics.Process]::Start($psi) | Out-Null
-        L ("restart OK  (swap=" + $ok + ")")
-    } catch {
-        L ("restart FAIL: " + $_)
-    }
+        [System.IO.File]::WriteAllText($stamp,
+            ("applied " + (Get-Date -Format o) + " files=" + $copied + " sha256=" + $dstHash + "`r`n"),
+            (New-Object System.Text.UTF8Encoding($false)))
+    } catch { }
+    $cleaned = Remove-Path $NewDir
+    L ("package dir removed=" + $cleaned)
+    if (-not $cleaned) { Schedule-DeleteOnReboot $NewDir }
 } else {
-    L ("restart skipped  (swap=" + $ok + ", exe missing)")
+    Write-Result 'FAIL' ('verify=' + $verified + ' failed=' + $failed.Count)
 }
 
-# 7. cleanup old version(s); anything still locked is removed on next reboot
-$cleanupTargets = @($OldDir) + $staleDirs
-if ($lockedOld -and ($cleanupTargets -notcontains $lockedOld)) { $cleanupTargets += $lockedOld }
-foreach ($d in $cleanupTargets) {
-    if ($d -and (Test-Path $d)) {
-        $cleaned = Remove-Path $d
-        if (-not $cleaned) { Schedule-DeleteOnReboot $d }
-        L ("cleanup [" + $d + "] done=" + $cleaned)
-    }
+# 7. drop a stale old directory from earlier attempts, if any
+if (Test-Path -LiteralPath $OldDir) {
+    $cleanedOld = Remove-Path $OldDir
+    if (-not $cleanedOld) { Schedule-DeleteOnReboot $OldDir }
+    L ("stale old dir removed=" + $cleanedOld)
 }
 
+Restart-App 'done'
 L "apply done"
 '''
 

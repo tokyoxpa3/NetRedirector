@@ -252,6 +252,10 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
         # [新增] 載入設定
         QTimer.singleShot(100, self.load_config)
 
+        # [自動更新] 上一次套用結果 (由 apply_update.ps1 寫入 update_result.txt)。
+        # 失敗一定要讓使用者看見：舊版的行為是「重啟後還是舊版」卻完全靜默。
+        QTimer.singleShot(800, self._check_last_update_result)
+
         # [自動更新] 啟動時背景檢查 (延後至設定載入完成後，依設定決定是否執行)
         QTimer.singleShot(1200, self._on_startup_update_check)
 
@@ -1206,6 +1210,41 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
             f"{self.t('NetRedirector x GameProxyHub 整合專業版')}\n\n"
             f"{self.t('版本:')} {APP_VERSION}"
         )
+
+    def _check_last_update_result(self):
+        """顯示上一次「套用更新」的結果（成敗由 apply_update.ps1 寫入）。
+
+        為什麼需要這個：舊流程套用失敗時只寫日誌，然後照樣重啟舊版，
+        使用者看到的只有「重啟很久、還是舊版」，完全沒有原因可循。
+        """
+        try:
+            dist = updater.current_dist_dir()
+        except Exception:
+            return
+        path = os.path.join(dist, "update_result.txt")
+        if not os.path.isfile(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                raw = f.read().strip()
+        except OSError:
+            return
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        parts = raw.split("\t")
+        status = parts[0].strip() if parts else ""
+        detail = parts[2].strip() if len(parts) > 2 else ""
+        if status == "OK":
+            self.append_log(f"{self.t('更新已套用：')}{detail}")
+            return
+        self.append_log(f"{self.t('更新套用失敗：')}{detail}")
+        QMessageBox.warning(
+            self, self.t("更新失敗"),
+            f"{self.t('新版本已下載，但套用時失敗，程式仍是舊版。')}\n\n"
+            f"{self.t('原因：')}{detail or self.t('未知')}\n\n"
+            f"{self.t('詳細記錄：update_apply.log')}")
 
     def _on_startup_update_check(self):
         """啟動時若「自動檢查更新」已勾選，且本次尚未檢查過，則背景查一次。"""
