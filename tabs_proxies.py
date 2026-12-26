@@ -20,6 +20,7 @@ from i18n import i18n as tr
 from autosave import AutoSaveMixin
 import proxy_core  # noqa: F401 — 模組化測試要求 mixin 模組可解析此名稱
 import ui_theme
+import gateway_follow
 from app_helpers import check_proxy_connection  # [Fixed] test_all_proxies 需要
 from NetRedirector import ProxyType
 
@@ -41,7 +42,7 @@ class ProxyDialog(QDialog):
         self.setWindowTitle(
             tr.t("編輯代理 (ID: {pid})").format(pid=proxy_data.get('id', 0))
             if self._editing else tr.t("新增外部代理 (SOCKS5/HTTP)"))
-        self.resize(460, 360)
+        self.resize(460, 420)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(14)
@@ -80,6 +81,20 @@ class ProxyDialog(QDialog):
             "僅在攔截到該網域的明文 DNS 時有效，否則自動改用 IP。"))
         form.addRow(tr.t("遠端 DNS:"), self.chk_send_domain)
 
+        # [自動閘道] 手機熱點每次重開會換網段，勾選後由程式跟隨預設閘道 IP
+        self.chk_auto_gateway = QCheckBox(tr.t("自動使用預設閘道 IP（手機熱點）"))
+        self.chk_auto_gateway.setToolTip(tr.t(
+            "勾選後，啟動時與網路變化時會自動抓取目前連線網卡的預設閘道 IP 並更新此代理"
+            "（保留相同代理 ID，規則不需重刷）。切換前會先驗證該 IP:Port 的 SOCKS5 握手，"
+            "失敗則保留舊 IP 並在日誌記錄原因。"))
+        form.addRow(tr.t("自動閘道:"), self.chk_auto_gateway)
+
+        self.ent_gateway_ssid = QLineEdit()
+        self.ent_gateway_ssid.setPlaceholderText(tr.t("選填：只在連上此熱點 SSID 時更新"))
+        self.ent_gateway_ssid.setEnabled(False)
+        form.addRow(tr.t("熱點 SSID:"), self.ent_gateway_ssid)
+        self.chk_auto_gateway.toggled.connect(self._on_auto_gateway_toggled)
+
         layout.addLayout(form)
         layout.addStretch()
 
@@ -99,6 +114,13 @@ class ProxyDialog(QDialog):
         if self._editing:
             self._load(proxy_data)
 
+    def _on_auto_gateway_toggled(self, checked):
+        self.ent_gateway_ssid.setEnabled(checked)
+        if checked:
+            self.ent_ip.setPlaceholderText(tr.t("留空 = 自動偵測目前閘道"))
+        else:
+            self.ent_ip.setPlaceholderText(tr.t("IP 地址"))
+
     def _load(self, proxy_data):
         self.ent_name.setText(proxy_data.get('name', ''))
         idx = self.combo_type.findText(proxy_data.get('type', 'SOCKS5'))
@@ -109,9 +131,14 @@ class ProxyDialog(QDialog):
         self.ent_user.setText(proxy_data.get('user', ''))
         self.ent_pass.setText(proxy_data.get('pass', ''))
         self.chk_send_domain.setChecked(bool(proxy_data.get('send_domain', False)))
+        auto_gateway = bool(proxy_data.get('auto_gateway', False))
+        self.chk_auto_gateway.setChecked(auto_gateway)
+        self._on_auto_gateway_toggled(auto_gateway)
+        self.ent_gateway_ssid.setText(proxy_data.get('gateway_ssid', '') or '')
 
     def get_data(self):
         """收集表單內容 (去除前後空白；密碼原樣保留)。"""
+        auto_gateway = self.chk_auto_gateway.isChecked()
         data = {
             'name': self.ent_name.text().strip(),
             'type': self.combo_type.currentText(),
@@ -119,10 +146,13 @@ class ProxyDialog(QDialog):
             'port': self.ent_port.text().strip(),
             'user': self.ent_user.text(),
             'pass': self.ent_pass.text(),
+            'auto_gateway': auto_gateway,
         }
         # 只在勾選時帶上，維持既有回傳字典形狀（未勾選 = 不帶此欄位）
         if self.chk_send_domain.isChecked():
             data['send_domain'] = True
+        if auto_gateway:
+            data['gateway_ssid'] = self.ent_gateway_ssid.text().strip()
         return data
 
 
@@ -230,6 +260,19 @@ class ProxiesTabMixin(AutoSaveMixin):
         pwd = data['pass']
         ptype_str = data['type']
         send_domain = bool(data.get('send_domain', False))
+        auto_gateway = bool(data.get('auto_gateway', False))
+        gateway_ssid = ((data.get('gateway_ssid') or '').strip()
+                        if auto_gateway else '')
+        # [自動閘道] 勾選後 IP 可留空：存檔當下先抓一次目前的預設閘道；
+        # 之後每次啟動/網路變化都會再自動跟隨（見 gateway_follow.py）。
+        if auto_gateway and not ip:
+            gw = gateway_follow.get_default_gateway()
+            if gw is None:
+                QMessageBox.warning(
+                    self, self.t("警告"),
+                    self.t("找不到預設閘道 IP，請先連上手機熱點或手動填入 IP"))
+                return
+            ip = gw.ip
         if not name or not ip or not port_str:
             QMessageBox.warning(self, self.t("警告"), self.t("名稱、IP 與 Port 為必填"))
             return
@@ -265,8 +308,12 @@ class ProxiesTabMixin(AutoSaveMixin):
                         if p['id'] == old_proxy_id:
                             p.update({'name': name, 'type': ptype_str, 'ip': ip,
                                       'port': port, 'user': user, 'pass': pwd,
-                                      'send_domain': send_domain})
+                                      'send_domain': send_domain,
+                                      'auto_gateway': auto_gateway,
+                                      'gateway_ssid': gateway_ssid})
                     self.bridge.set_proxy_send_domain(old_proxy_id, send_domain)
+                    self._forget_gateway_failure(old_proxy_id)
+                    self._after_proxy_config_changed(auto_gateway)
                     # [Fixed] 改名時同步置換引用此代理的規則 (新舊前綴與舊版
                     # 無前綴都要比對): 否則存檔後規則仍指向舊名稱, 下次啟動
                     # 代理解析落空 → 規則靜默退回直連
@@ -305,9 +352,12 @@ class ProxiesTabMixin(AutoSaveMixin):
                 'user': user,
                 'pass': pwd,
                 'latency': '-',
-                'send_domain': send_domain
+                'send_domain': send_domain,
+                'auto_gateway': auto_gateway,
+                'gateway_ssid': gateway_ssid,
             })
             self.bridge.set_proxy_send_domain(pid, send_domain)
+            self._after_proxy_config_changed(auto_gateway)
             self.refresh_custom_proxy_table()
             self.refresh_proxy_combobox()
             self.append_log(f"自訂代理已新增: {name}")
@@ -319,6 +369,18 @@ class ProxiesTabMixin(AutoSaveMixin):
             self._request_save()
         else:
             QMessageBox.warning(self, self.t("失敗"), self.t("DLL 無法添加代理配置"))
+
+    # ----------------------------------------------------------- 自動閘道輔助
+    def _forget_gateway_failure(self, proxy_id):
+        follower = getattr(self, '_gateway_follower', None)
+        if follower is not None:
+            follower.forget(proxy_id)
+
+    def _after_proxy_config_changed(self, auto_gateway):
+        if auto_gateway:
+            schedule = getattr(self, '_schedule_auto_gateway_check', None)
+            if callable(schedule):
+                schedule(300)
 
     # ----------------------------------------------------------- 批次測速
     def test_all_proxies(self):
@@ -379,8 +441,15 @@ class ProxiesTabMixin(AutoSaveMixin):
             self.table_custom_proxies.setItem(row, 0, QTableWidgetItem(str(p['id'])))
             self.table_custom_proxies.setItem(row, 1, QTableWidgetItem(p['name']))
             self.table_custom_proxies.setItem(row, 2, QTableWidgetItem(p['type']))
-            self.table_custom_proxies.setItem(
-                row, 3, QTableWidgetItem(f"{p['ip']}:{p['port']}"))
+            ip_text = f"{p['ip']}:{p['port']}"
+            ip_item = QTableWidgetItem(ip_text)
+            if p.get('auto_gateway'):
+                ip_item.setText(f"🌐 {ip_text}")
+                tip = "自動跟隨預設閘道 IP"
+                if p.get('gateway_ssid'):
+                    tip += f"（限定熱點：{p['gateway_ssid']}）"
+                ip_item.setToolTip(tip)
+            self.table_custom_proxies.setItem(row, 3, ip_item)
             auth = "Yes" if p['user'] else "No"
             self.table_custom_proxies.setItem(row, 4, QTableWidgetItem(auth))
 

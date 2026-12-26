@@ -3,7 +3,9 @@ import socket
 import struct
 import time
 import ctypes
-from ctypes import Structure, POINTER, c_void_p, c_char_p, c_wchar_p, c_ulong, c_ushort, c_ubyte, c_uint, c_int, byref, sizeof, cast
+from ctypes import (Structure, POINTER, c_void_p, c_char_p, c_wchar_p,
+                    c_ulong, c_ushort, c_ubyte, c_uint, c_int, c_ulonglong,
+                    byref, sizeof, cast)
 
 # ==========================================
 # Windows API 定義 (IP Helper API & Winsock)
@@ -54,8 +56,11 @@ AF_INET6 = 23  # Windows 上的 AF_INET6 值
 GAA_FLAG_SKIP_ANYCAST = 0x0002
 GAA_FLAG_SKIP_MULTICAST = 0x0004
 GAA_FLAG_SKIP_DNS_SERVER = 0x0008
+GAA_FLAG_INCLUDE_GATEWAYS = 0x0080  # FirstGatewayAddress 才會被填滿
 ERROR_BUFFER_OVERFLOW = 111
 IF_OPER_STATUS_UP = 1
+IF_TYPE_ETHERNET_CSMACD = 6
+IF_TYPE_IEEE80211 = 71  # Wi-Fi（無線網卡）
 INVALID_HANDLE_VALUE = c_void_p(-1).value
 
 # --- 結構體定義 ---
@@ -108,6 +113,15 @@ IP_ADAPTER_ADDRESSES._fields_ = [
     ("Mtu", c_ulong),
     ("IfType", c_ulong),
     ("OperStatus", c_uint),
+    # 以下欄位是為了讀 FirstGatewayAddress 才補上的（順序必須與
+    # IP_ADAPTER_ADDRESSES_LH 完全一致，否則偏移會全部跑掉）。
+    ("Ipv6IfIndex", c_ulong),
+    ("ZoneIndices", c_ulong * 16),
+    ("FirstPrefix", c_void_p),
+    ("TransmitLinkSpeed", c_ulonglong),
+    ("ReceiveLinkSpeed", c_ulonglong),
+    ("FirstWinsServerAddress", c_void_p),
+    ("FirstGatewayAddress", POINTER(IP_ADAPTER_UNICAST_ADDRESS)),
 ]
 
 class IP_OPTION_INFORMATION(Structure):
@@ -132,7 +146,8 @@ def get_system_interfaces():
     if not iphlpapi: return interfaces
 
     size = c_ulong(15000)
-    flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER
+    flags = (GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST
+             | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS)
     
     # 第一次呼叫 (獲取大小)
     ret = iphlpapi.GetAdaptersAddresses(AF_INET, flags, None, None, byref(size))
@@ -184,12 +199,34 @@ def get_system_interfaces():
                         
                 p_unicast = unicast.Next
 
+            # 預設閘道（IPv4）：手機熱點情境下就是手機熱點本身的位址
+            gateway = None
+            p_gw = adapter.FirstGatewayAddress
+            while p_gw:
+                try:
+                    gw_addr = p_gw.contents.Address.lpSockaddr
+                    if gw_addr and gw_addr.contents.sa_family == AF_INET:
+                        addr_ptr = cast(
+                            ctypes.addressof(gw_addr.contents) + 4,
+                            POINTER(c_ubyte * 4))
+                        b = addr_ptr.contents
+                        gw_ip = f"{b[0]}.{b[1]}.{b[2]}.{b[3]}"
+                        if gw_ip != "0.0.0.0":
+                            gateway = gw_ip
+                            break
+                except Exception:
+                    break
+                p_gw = p_gw.contents.Next
+
             if ipv4:
                 interfaces[name] = {
                     'ipv4': ipv4,
                     'ipv6': ipv6,
                     'connected': (adapter.OperStatus == IF_OPER_STATUS_UP),
-                    'is_vpn': check_is_vpn(name) or check_is_vpn(desc)
+                    'is_vpn': check_is_vpn(name) or check_is_vpn(desc),
+                    'gateway': gateway,
+                    'if_type': int(adapter.IfType),
+                    'if_index': int(adapter.IfIndex),
                 }
 
         except Exception:

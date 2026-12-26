@@ -64,6 +64,40 @@ def test_proxy_dialog_edit_button_label():
     assert edit_dialog.btn_save.objectName() == "WarnBtn"
 
 
+def test_proxy_dialog_auto_gateway_fields():
+    _app()
+    dialog = tabs_proxies.ProxyDialog(None)
+    assert dialog.chk_auto_gateway.isChecked() is False
+    assert dialog.ent_gateway_ssid.isEnabled() is False
+
+    dialog.ent_name.setText("Phone")
+    dialog.ent_port.setText("1080")
+    dialog.chk_auto_gateway.setChecked(True)
+    assert dialog.ent_gateway_ssid.isEnabled() is True
+    dialog.ent_gateway_ssid.setText("  MyPhone  ")
+    data = dialog.get_data()
+    assert data["auto_gateway"] is True
+    assert data["gateway_ssid"] == "MyPhone"
+    assert data["ip"] == ""   # 留空由存檔時自動解析閘道
+
+
+def test_proxy_dialog_auto_gateway_prefills_for_edit():
+    _app()
+    proxy = {
+        "id": 3, "name": "Phone", "type": "SOCKS5", "ip": "10.186.24.218",
+        "port": 1080, "user": "", "pass": "", "latency": "-",
+        "auto_gateway": True, "gateway_ssid": "MyPhone",
+    }
+    dialog = tabs_proxies.ProxyDialog(None, proxy_data=proxy)
+    assert dialog.chk_auto_gateway.isChecked() is True
+    assert dialog.ent_gateway_ssid.isEnabled() is True
+    assert dialog.ent_gateway_ssid.text() == "MyPhone"
+    data = dialog.get_data()
+    assert data["auto_gateway"] is True
+    assert data["gateway_ssid"] == "MyPhone"
+    assert data["ip"] == "10.186.24.218"
+
+
 def test_status_emoji_mapping():
     assert tabs_proxies._STATUS_EMOJI["green"] == "🟢"
     assert tabs_proxies._STATUS_EMOJI["orange"] == "🟡"

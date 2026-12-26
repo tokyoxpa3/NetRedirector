@@ -267,6 +267,29 @@ def test_auto_direct_enabled_default_and_roundtrip(tmp_path):
     assert config_store.load_config_file(path)["auto_direct_enabled"] is False
 
 
+def test_auto_gateway_flag_persisted_only_when_enabled(tmp_path):
+    """auto_gateway 只在勾選時寫入；gateway_ssid 只在非空時保存（向後相容）。"""
+    proxies, rules = sample_state()
+    data = config_store.build_config_data("zh_TW", "", False, {}, proxies, rules)
+    assert "auto_gateway" not in data["proxies"][0]
+    assert "gateway_ssid" not in data["proxies"][0]
+
+    proxies[0]["auto_gateway"] = True
+    proxies[0]["gateway_ssid"] = "  MyPhone  "
+    proxies[1]["auto_gateway"] = True   # 無 SSID
+    data2 = config_store.build_config_data("zh_TW", "", False, {}, proxies, rules)
+    assert data2["proxies"][0]["auto_gateway"] is True
+    assert data2["proxies"][0]["gateway_ssid"] == "MyPhone"
+    assert data2["proxies"][1]["auto_gateway"] is True
+    assert "gateway_ssid" not in data2["proxies"][1]
+
+    path = os.path.join(tmp_path, "config.json")
+    assert config_store.save_config_file(path, data2) is None
+    loaded = config_store.load_config_file(path)
+    assert loaded["proxies"][0]["auto_gateway"] is True
+    assert loaded["proxies"][0]["gateway_ssid"] == "MyPhone"
+
+
 # ----------------------------------------------------------- IPv6 防洩漏狀態
 
 def test_ipv6_guard_default_is_off():

@@ -60,6 +60,13 @@ def build_config_data(lang, ping_target, minimize_to_tray, hubs, custom_proxies,
         # 字典形狀（還原端一律 p.get('send_domain', False)，缺欄位即視為關閉）
         if p.get('send_domain'):
             entry["send_domain"] = True
+        # [Added] 自動跟隨預設閘道 IP（手機熱點代理）：同樣只在啟用時寫入，
+        # 舊設定檔缺欄位即視為關閉；gateway_ssid 僅在非空時保存。
+        if p.get('auto_gateway'):
+            entry["auto_gateway"] = True
+            ssid = (p.get('gateway_ssid') or '').strip()
+            if ssid:
+                entry["gateway_ssid"] = ssid
         config_data["proxies"].append(entry)
 
     for r in rules:

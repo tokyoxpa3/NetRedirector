@@ -33,6 +33,7 @@ import control_api  # [本機控制 API] 讓自家工具查詢/請求直連規�
 from autosave import SaveScheduler  # [自動存檔] 變更即存 + 關機前強制落地
 import interface_metrics  # [介面計量] SoftEther 虛擬網卡 vs 實體網卡計量校正
 import ipv6_guard  # [IPv6 防洩漏] 停用實體網卡 TCP/IPv6 並可精準還原
+import gateway_follow  # [自動閘道] 手機熱點代理 IP 自動跟隨預設閘道
 from ipv6_guard_ui import IPv6GuardDialog  # [IPv6 防洩漏] 網卡選擇對話框
 from app_helpers import (  # [模組化] GUI 輔助元件 (自本檔抽出)
     check_proxy_connection, SignalLogHandler, NetworkMonitorWorker, RedirectorSignals,
@@ -113,6 +114,10 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
     update_proxy_table_signal = Signal() 
     metric_sync_done = Signal(object)  # 背景校正介面計量的結果 (dict)
     ipv6_reapply_done = Signal(object)  # 啟動時重新套用 IPv6 防護的結果 (dict)
+    # [自動閘道] 背景執行緒 → UI 執行緒
+    auto_gateway_log = Signal(str)
+    auto_gateway_update = Signal(int, str, str)  # proxy_id, new_ip, old_ip
+    auto_gateway_check_done = Signal()
     CONFIG_FILE = "config.json"  # [新增] 設定檔路徑
 
     def __init__(self):
@@ -211,6 +216,17 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
         # 系統匣 (需在 setup_ui 之後，chkbox 已存在；且需有 QApplication)
         self._setup_tray()
 
+        # [自動閘道] 手機熱點 IP 會隨熱點重開而變；勾選 auto_gateway 的代理
+        # 由背景執行緒解析預設閘道 + SOCKS5 握手驗證後原地更新 IP。
+        self._gateway_follower = gateway_follow.GatewayFollower()
+        self._gateway_worker_running = False
+        self._gateway_check_pending = False
+        self._last_net_sig = None
+        self._auto_gateway_timer = QTimer(self)
+        self._auto_gateway_timer.setSingleShot(True)
+        self._auto_gateway_timer.timeout.connect(
+            self._start_auto_gateway_check)
+
         # 啟動網路監控
         self.monitor_thread = NetworkMonitorWorker(self.ping_target)
         self.monitor_thread.data_updated.connect(self.on_network_update)
@@ -230,6 +246,9 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
         self.update_proxy_table_signal.connect(self.refresh_custom_proxy_table)
         self.metric_sync_done.connect(self._on_metric_sync_done)
         self.ipv6_reapply_done.connect(self._on_ipv6_reapply_done)
+        self.auto_gateway_log.connect(self.append_log)
+        self.auto_gateway_update.connect(self._apply_auto_gateway_update)
+        self.auto_gateway_check_done.connect(self._on_auto_gateway_check_done)
 
         # [本機控制 API] 跨執行緒把請求排回 UI 執行緒 (規則讀寫必須在此)。
         # 連線必須在 API server 啟動前建立，否則第一筆請求可能落空。
@@ -649,6 +668,8 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
         # 程式晚啟動時，靠這一步補上直連規則 (目標程式較晚啟動時，則由它
         # 自己呼叫 API 請求，兩者互補即可涵蓋誰先誰後，且不需持續輪詢)。
         QTimer.singleShot(0, self._scan_auto_direct_targets)
+        # [自動閘道] 設定還原完成後排一次檢查（啟動時即跟隨目前熱點 IP）
+        self._schedule_auto_gateway_check(500)
 
     def _apply_loaded_config(self):
         # [Fixed] 先記錄檔案是否存在: 讀取前存在但解析失敗 → 這次真的氈損
@@ -727,6 +748,10 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
                 if pid > 0:
                     send_domain = bool(p.get('send_domain', False))
                     self.bridge.set_proxy_send_domain(pid, send_domain)
+                    auto_gateway = bool(p.get('auto_gateway', False))
+                    gateway_ssid = (
+                        (p.get('gateway_ssid') or '').strip()
+                        if auto_gateway else '')
                     self.custom_proxies.append({
                         'id': pid, # 取得新的 ID
                         'name': p['name'],
@@ -736,7 +761,9 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
                         'user': p['user'],
                         'pass': plain_pass,
                         'latency': '-',
-                        'send_domain': send_domain
+                        'send_domain': send_domain,
+                        'auto_gateway': auto_gateway,
+                        'gateway_ssid': gateway_ssid,
                     })
             self.refresh_custom_proxy_table()
 
@@ -1142,6 +1169,99 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
             self.refresh_hub_table()
         if hasattr(self, 'table_vpn_nics'):
             self._vpn_update_live_status()
+        self._on_network_topology_changed(interfaces)
+
+    # --------------------------------------------------------- 自動閘道跟隨
+    def _on_network_topology_changed(self, interfaces):
+        """網卡/IP/閘道組合有變才排一次自動閘道檢查（每 3 秒的輪詢不重做）。"""
+        sig = tuple(sorted(
+            (name, d.get('ipv4'), bool(d.get('connected')), d.get('gateway'))
+            for name, d in interfaces.items()))
+        if sig == self._last_net_sig:
+            return
+        self._last_net_sig = sig
+        self._schedule_auto_gateway_check(1200)
+
+    def _schedule_auto_gateway_check(self, delay_ms=600):
+        timer = getattr(self, '_auto_gateway_timer', None)
+        if timer is None:
+            return
+        timer.start(delay_ms)
+
+    def _start_auto_gateway_check(self):
+        """UI 執行緒：快照勾選 auto_gateway 的代理並丟給背景執行緒檢查。"""
+        if self._gateway_worker_running:
+            self._gateway_check_pending = True
+            return
+        keys = ('id', 'name', 'type', 'ip', 'port', 'user', 'pass',
+                'auto_gateway', 'gateway_ssid')
+        targets = [
+            {k: p.get(k) for k in keys}
+            for p in self.custom_proxies if p.get('auto_gateway')]
+        if not targets:
+            return
+        self._gateway_worker_running = True
+        threading.Thread(
+            target=self._auto_gateway_worker, args=(targets,),
+            daemon=True).start()
+
+    def _auto_gateway_worker(self, targets):
+        try:
+            updates, logs = self._gateway_follower.check(targets)
+            for line in logs:
+                self.auto_gateway_log.emit(line)
+            for pid, new_ip, old_ip in updates:
+                self.auto_gateway_update.emit(int(pid), new_ip, old_ip)
+        except Exception:  # noqa: BLE001 — 背景執行緒需自行回報
+            import traceback
+            self.auto_gateway_log.emit(
+                "自動閘道檢查發生錯誤:\n" + traceback.format_exc().strip())
+        finally:
+            self.auto_gateway_check_done.emit()
+
+    def _on_auto_gateway_check_done(self):
+        self._gateway_worker_running = False
+        if self._gateway_check_pending:
+            self._gateway_check_pending = False
+            self._schedule_auto_gateway_check(300)
+
+    def _apply_auto_gateway_update(self, proxy_id, new_ip, old_ip):
+        """UI 執行緒：把通過驗證的新閘道 IP 原地寫回 DLL（ID 不變）。"""
+        proxy = next(
+            (p for p in self.custom_proxies
+             if int(p['id']) == int(proxy_id) and p.get('auto_gateway')),
+            None)
+        if proxy is None or proxy.get('ip') == new_ip:
+            return
+        edit_fn = getattr(
+            self.bridge.lib, 'NetRedirector_EditProxyConfig', None)
+        if edit_fn is None:
+            self.append_log(
+                f"自動閘道：目前 DLL 不支援原地更新代理，無法切換 {proxy['name']}")
+            return
+        ptype = (ProxyType.SOCKS5 if proxy.get('type') == 'SOCKS5'
+                 else ProxyType.HTTP)
+        try:
+            ok = edit_fn(
+                int(proxy['id']), ptype,
+                proxy['name'].encode('utf-8'), new_ip.encode('utf-8'),
+                int(proxy['port']), proxy.get('user', '').encode('utf-8'),
+                proxy.get('pass', '').encode('utf-8'), True)
+        except Exception as e:  # noqa: BLE001 — DLL 呼叫失敗只記錄，不崩潰
+            ok = False
+            self.append_log(f"自動閘道：更新代理 {proxy['name']} 時發生錯誤: {e}")
+        if not ok:
+            self.append_log(
+                f"自動閘道：DLL 更新代理 {proxy['name']} 失敗，"
+                f"保留舊 IP {proxy.get('ip', '')}")
+            return
+        proxy['ip'] = new_ip
+        self.refresh_custom_proxy_table()
+        self.refresh_proxy_combobox()
+        self.append_log(
+            f"自動閘道：代理 {proxy['name']} IP 已更新 {old_ip} → {new_ip}"
+            "（ID 不變，立即生效）")
+        self._request_save()
 
     def on_traffic_event(self, process, pid, ip, port, info):
         if pid == os.getpid():

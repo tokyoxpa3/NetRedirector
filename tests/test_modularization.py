@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 def test_all_modules_importable():
     for mod in ["app_helpers", "autosave", "config_store", "rule_utils",
+                "gateway_follow",
                 "tabs_hub", "tabs_rules", "tabs_proxies", "tabs_monitor",
                 "tabs_vpngate", "vpngate", "vpn_history"]:
         importlib.import_module(mod)
