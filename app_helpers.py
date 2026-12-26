@@ -326,4 +326,7 @@ class NetworkMonitorWorker(QThread):
 # --- NetRedirector 信號 ---
 class RedirectorSignals(QObject):
     log_received = Signal(str)
+    # [系統日誌分離] 應用程式自己寫給使用者的日誌走這條，不經過 DLL 日誌過濾器；
+    # log_received 只保留給引擎回呼，讓過濾器可以安全地隱藏未知的技術訊息。
+    user_log = Signal(str)
     traffic_received = Signal(str, int, str, int, str)

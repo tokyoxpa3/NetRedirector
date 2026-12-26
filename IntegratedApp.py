@@ -34,6 +34,7 @@ from autosave import SaveScheduler  # [自動存檔] 變更即存 + 關機前強
 import interface_metrics  # [介面計量] SoftEther 虛擬網卡 vs 實體網卡計量校正
 import ipv6_guard  # [IPv6 防洩漏] 停用實體網卡 TCP/IPv6 並可精準還原
 import gateway_follow  # [自動閘道] 手機熱點代理 IP 自動跟隨預設閘道
+import log_filter  # [系統日誌] 引擎技術日誌 → 使用者看得懂的重要事件
 from ipv6_guard_ui import IPv6GuardDialog  # [IPv6 防洩漏] 網卡選擇對話框
 from app_helpers import (  # [模組化] GUI 輔助元件 (自本檔抽出)
     check_proxy_connection, SignalLogHandler, NetworkMonitorWorker, RedirectorSignals,
@@ -190,7 +191,11 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
         # 設置 Redirector 回調
         self.redir_signals = RedirectorSignals()
         self.redir_signals.log_received.connect(self.on_dll_log)
+        self.redir_signals.user_log.connect(self.append_log)
         self.redir_signals.traffic_received.connect(self.on_traffic_event)
+        # [系統日誌] 引擎原始訊息 → 使用者看得懂的重要事件（完整內容仍寫入
+        # NetRedirector.engine.log，這裡只決定視窗顯示什麼）。
+        self._sys_log_filter = log_filter.SystemLogFilter()
         
         self.bridge.set_log_callback(self.redir_signals.log_received.emit)
         self.bridge.set_connection_callback(self.redir_signals.traffic_received.emit)
@@ -279,6 +284,9 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
         QTimer.singleShot(1200, self._on_startup_update_check)
 
         self.append_log("系統就緒。")
+        self.append_log(
+            "提示：系統日誌只顯示對使用者有影響的重要事件；完整技術記錄存於 "
+            "NetRedirector.engine.log，回報問題時請一併附上。")
 
     # --- 多國語系支援 ---
     def t(self, s):
@@ -1270,7 +1278,11 @@ class MainWindow(QMainWindow, HubTabMixin, RulesTabMixin, ProxiesTabMixin, Monit
         self.append_traffic_row(process, pid, ip, port, info)
 
     def on_dll_log(self, msg):
-        self.append_log(f"[DLL] {msg}")
+        # 引擎日誌只把「有影響、看得懂」的事件放進系統日誌；其餘留在
+        # NetRedirector.engine.log（過濾與去重規則見 log_filter.py）。
+        line = self._sys_log_filter.feed(msg)
+        if line:
+            self.append_log(line)
 
     def append_log(self, msg):
         self.txt_log.append(msg)

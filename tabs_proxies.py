@@ -394,7 +394,7 @@ class ProxiesTabMixin(AutoSaveMixin):
                         if success:
                             p['latency'] = f"{ms}ms (IP: {result})"
                             p['status_color'] = "green" if ms < 500 else "orange"
-                            self.redir_signals.log_received.emit(
+                            self.redir_signals.user_log.emit(
                                 f"測試成功: {p['name']} -> {result}")
                         else:
                             err_msg = str(result)
@@ -409,10 +409,10 @@ class ProxiesTabMixin(AutoSaveMixin):
                         p['status_color'] = "red"
                     self.update_proxy_table_signal.emit()
                     time.sleep(0.05)
-                self.redir_signals.log_received.emit("所有代理測試完成。")
+                self.redir_signals.user_log.emit("所有代理測試完成。")
             except Exception:  # noqa: BLE001 — 背景執行緒需自行回報
                 err_trace = traceback.format_exc()
-                self.redir_signals.log_received.emit(f"測試線程嚴重崩潰:\n{err_trace}")
+                self.redir_signals.user_log.emit(f"測試線程嚴重崩潰:\n{err_trace}")
 
         threading.Thread(target=worker_func, daemon=True).start()
 
